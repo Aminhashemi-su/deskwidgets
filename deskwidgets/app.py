@@ -1,0 +1,1155 @@
+"""Startup, the calendar card, and one worker for Graph."""
+
+import gc
+import os
+import time
+import tkinter as tk
+from datetime import date, datetime
+
+from deskwidgets import config, log, schedule, sprites, state, theme, tray, winapi
+from deskwidgets.auth import Auth
+from deskwidgets.cards.calendar_card import CalendarCard
+from deskwidgets.cards.todo_card import TodoCard
+from deskwidgets.googlecal import Fetch, GoogleCal, calendar_wait, next_google, present
+from deskwidgets.graph import Graph
+from deskwidgets.model import month_fetch_bounds_naive, up_next_bounds_naive
+from deskwidgets.worker import Worker
+
+
+class App:
+    def __init__(self, root, scale):
+        self.root = root
+        self.scale = scale
+        self._auth = Auth()
+        self._graph = Graph()
+        self._google = GoogleCal(self._graph.session)
+        self._google_view = None
+        self._google_connecting = False
+        self._g_gen = 0
+        self._outlook = None
+        self._worker = Worker(self._schedule)
+        self._generation = 0
+        saved = state.load(state.path())
+        self._layout = saved.layout
+        self._glass = saved.glass
+        self._state_path = state.path()
+        self._hidden = set(saved.hidden_calendars)
+        self._stacked = saved.stacked
+        self._list_id = saved.list_id
+        self._calendar_shown = saved.show_calendar
+        self._todo_shown = saved.show_todo
+        self._signed_out = saved.signed_out
+        self._signed_in = False
+        self._ready = False
+        self._exiting = False
+        self._cal_gen = 0
+        self._task_gen = 0
+        self._cal_busy = False
+        self._task_busy = False
+        self._cal_fails = 0
+        self._task_fails = 0
+        self._cal_at = None
+        self._cal_range = None
+        self._cal_cache = {}
+        self._task_at = None
+        self._tasks_updated = None
+        self._edits = 0
+        self._refresh_after = {"calendar": None, "tasks": None, "edit": None}
+        self._settle_after = None
+        self._trim_after = None
+        self._tray = None
+        today = date.today()
+        self._month = today.replace(day=1)
+        self._have = False
+        self._updated = None
+        sprites.warm(scale)
+        fonts = theme.Fonts(root, scale)
+        margin = theme.px(theme.MARGIN, scale)
+        stack = theme.px(theme.STACK_GAP, scale)
+        width = theme.px(theme.CARD_WIDTH, scale)
+        low = theme.UPNEXT_MIN if self._layout == "upnext" else theme.month_card_height(0)
+        calendar_height = theme.px(low, scale)
+        todo_height = theme.px(theme.todo_card_height(0), scale)
+        left, top, right, _bottom = winapi.work_area()
+        x = right - margin - width
+        y = top + margin
+        if saved.calendar and winapi.on_screen(saved.calendar[0], saved.calendar[1], width):
+            x, y = saved.calendar
+        elif not winapi.on_screen(x, y, width):
+            x, y = left + margin, top + margin
+        if (
+            not self._stacked
+            and saved.todo
+            and winapi.on_screen(saved.todo[0], saved.todo[1], width)
+        ):
+            todo_origin = saved.todo
+        else:
+            todo_origin = (x, y + calendar_height + stack)
+        self._calendar = CalendarCard(
+            root,
+            (width, calendar_height),
+            (x, y),
+            scale,
+            self.exit,
+            self.sign_in,
+            on_prev=lambda: self._shift(-1),
+            on_next=lambda: self._shift(1),
+            on_switch=self._switch_layout,
+            on_toggle=self._toggle,
+            on_retry=self._retry,
+            on_hide=self._hide_calendar,
+            on_google=self._on_google_menu,
+            on_today=self._jump_today,
+            shown=self._calendar_shown,
+            glass=self._glass,
+            fonts=fonts,
+        )
+        self._calendar.note_month(today.year, today.month, today)
+        self._calendar.note_layout(self._layout)
+        self._todo = TodoCard(
+            root,
+            (width, todo_height),
+            todo_origin,
+            scale,
+            self.exit,
+            self.sign_in,
+            on_retry=self._retry_tasks,
+            on_pick=self._pick_list,
+            on_add=self._add_task,
+            on_rename=self._rename_task,
+            on_complete=self._complete_task,
+            on_remove=self._remove_task,
+            on_hide=self._hide_todo,
+            shown=self._todo_shown,
+            glass=self._glass,
+            fonts=fonts,
+            on_important=self._set_task_importance,
+        )
+        self._calendar.on_moved = self._calendar_moved
+        self._todo.on_moved = self._todo_moved
+        self._calendar.on_height = self._follow_height
+        self._tasks_ok = False
+        self._origins = ((x, y), todo_origin)
+        self._sizes = ((width, calendar_height), (width, todo_height))
+        self._calendar.set_hidden(self._hidden)
+        self._calendar._google_state_fn = self._google_menu_state
+        self._calendar.set_google(self._google_menu_state())
+        winapi.restack_desktop()
+        winapi.install_hook()
+        self._tray = tray.Tray(
+            post=self._worker.post,
+            on_show=self.show_cards,
+            on_exit=self.exit,
+            on_calendar=self._set_calendar_shown,
+            on_todo=self._set_todo_shown,
+            on_refresh=self._refresh_now,
+            on_startup=self._set_startup,
+            show_calendar=self._calendar_shown,
+            show_todo=self._todo_shown,
+            startup=winapi.starts_with_windows(),
+            on_glass=self._set_glass,
+            glass=self._glass,
+        )
+        self._calendar.set_actions(
+            self.refresh_calendar, self.sign_out, self._set_startup, self._set_glass, self._stack_cards
+        )
+        self._todo.set_actions(
+            self.refresh_tasks, self.sign_out, self._set_startup, self._set_glass, self._stack_cards
+        )
+        self._sync_stack_menu()
+        self._apply_glass()
+        self._calendar.bind("<FocusIn>", lambda event: self._on_focus("calendar", event))
+        self._todo.bind("<FocusIn>", lambda event: self._on_focus("tasks", event))
+        self._calendar.canvas.bind("<FocusIn>", lambda event: self._on_focus("calendar", event))
+        self._todo.canvas.bind("<FocusIn>", lambda event: self._on_focus("tasks", event))
+        self._todo.entry.bind("<FocusIn>", lambda event: self._on_focus("tasks", event))
+
+    def show_cards(self):
+        """Show the cards the user left enabled, and lift them above other windows briefly."""
+        if self._calendar_shown:
+            self._calendar.show_on_screen(self._origins[0], self._sizes[0])
+        if self._todo_shown:
+            if self._stacked:
+                self._place_stacked_todo()
+                self._remember()
+            self._todo.show_on_screen(self._origins[1], self._sizes[1])
+        self._raise_briefly()
+
+    def _raise_briefly(self):
+        hwnds = []
+        if self._calendar_shown:
+            hwnds.append(self._calendar.hwnd)
+        if self._todo_shown:
+            hwnds.append(self._todo.hwnd)
+        winapi.lift_cards(hwnds)
+        if self._settle_after is not None:
+            self.root.after_cancel(self._settle_after)
+        self._settle_after = self.root.after(800, self._settle_raised)
+
+    def _settle_raised(self):
+        self._settle_after = None
+        winapi.settle_cards()
+
+    def _hide_calendar(self):
+        self._set_calendar_shown(False)
+
+    def _hide_todo(self):
+        self._set_todo_shown(False)
+
+    def _set_calendar_shown(self, shown):
+        self._calendar_shown = bool(shown)
+        if self._tray is not None:
+            self._tray.show_calendar = self._calendar_shown
+        if self._calendar_shown:
+            self._calendar.show_on_screen(self._origins[0], self._sizes[0])
+            if self._stacked and self._todo_shown:
+                self._place_stacked_todo()
+                self._remember()
+            self._save()
+            self._raise_briefly()
+            if self._signed_in and schedule.focus_due(
+                self._cal_at, time.monotonic(), config.FOCUS_REFRESH_SEC
+            ):
+                self._load("refresh", clear=False, hwnd=self._calendar.hwnd, background=True)
+            return
+        self._calendar.withdraw()
+        self._save()
+        winapi.restack_desktop()
+
+    def _set_todo_shown(self, shown):
+        self._todo_shown = bool(shown)
+        if self._tray is not None:
+            self._tray.show_todo = self._todo_shown
+        if self._todo_shown:
+            if self._stacked:
+                self._place_stacked_todo()
+                self._remember()
+            self._todo.show_on_screen(self._origins[1], self._sizes[1])
+            self._save()
+            self._raise_briefly()
+            if (
+                self._signed_in
+                and not (self._edits or self._todo.has_pending_edit())
+                and schedule.focus_due(self._task_at, time.monotonic(), config.FOCUS_REFRESH_SEC)
+            ):
+                self._load(
+                    "refresh",
+                    clear=False,
+                    hwnd=self._todo.hwnd,
+                    with_tasks=True,
+                    tasks_only=True,
+                    background=True,
+                )
+            return
+        self._todo.withdraw()
+        self._save()
+        winapi.restack_desktop()
+
+    def _refresh_now(self):
+        if self._exiting or not self._signed_in:
+            return
+        self._cal_cache.clear()
+        self._graph.clear_cache()
+        self._google.clear_cache()
+        self._load("refresh", clear=False, hwnd=self._calendar.hwnd, with_tasks=True)
+
+    def _set_glass(self, enabled):
+        self._glass = bool(enabled)
+        self._apply_glass()
+        if self._tray is not None:
+            self._tray.glass = self._glass
+        self._save()
+
+    def _apply_glass(self):
+        for card in (self._calendar, self._todo):
+            card.set_glass(self._glass)
+            card.refresh_menu()
+
+    def _set_startup(self, enabled):
+        enabled = bool(enabled)
+        try:
+            winapi.set_starts_with_windows(enabled)
+        except OSError:
+            return
+        if self._tray is not None:
+            self._tray.startup = enabled
+
+    def _place_stacked_todo(self):
+        gap = theme.px(theme.STACK_GAP, self.scale)
+        self._todo.move_to(
+            self._calendar.winfo_x(),
+            self._calendar.winfo_y() + self._calendar.height + gap,
+        )
+
+    def follow_windows_theme(self):
+        name = "light" if winapi.apps_use_light_theme() else "dark"
+        if name == theme.current():
+            return
+        theme.apply(name)
+        sprites.clear_cache()
+        sprites.warm(self.scale)
+        self._calendar.apply_theme()
+        self._todo.apply_theme()
+        winapi.restack_desktop()
+        gc.collect()
+        winapi.trim_working_set()
+
+    def sign_in(self, card):
+        self._load("interactive", clear=True, hwnd=card.hwnd, with_tasks=True)
+
+    def sign_out(self):
+        """Forget the account. A restart stays signed out until Sign in is clicked."""
+        self._show_signed_out()
+        self._signed_out = True
+        self._save()
+        self._worker.submit(self._auth.sign_out, lambda _value, _error: None)
+
+    def refresh_calendar(self):
+        if self._exiting or not self._signed_in:
+            return
+        self._cal_cache.clear()
+        self._graph.clear_cache()
+        self._google.clear_cache()
+        self._load("refresh", clear=False, hwnd=self._calendar.hwnd)
+
+    def refresh_tasks(self):
+        if self._exiting or not self._signed_in:
+            return
+        self._graph.clear_task_lists()
+        self._load("refresh", clear=False, hwnd=self._todo.hwnd, with_tasks=True, tasks_only=True)
+
+    def start(self):
+        if not self._signed_out:
+            self._load("startup", clear=True, hwnd=self._calendar.hwnd, with_tasks=True)
+        self._ready = True
+        self._trim_after = self.root.after(6000, self._trim_once)
+
+    def _trim_once(self):
+        self._trim_after = None
+        if self._exiting:
+            return
+        gc.collect()
+        winapi.trim_working_set()
+
+    def exit(self):
+        if self._exiting:
+            return
+        self._exiting = True
+        self._cancel_refresh()
+        if self._trim_after is not None:
+            try:
+                self.root.after_cancel(self._trim_after)
+            except tk.TclError:
+                pass
+            self._trim_after = None
+        if self._settle_after is not None:
+            try:
+                self.root.after_cancel(self._settle_after)
+            except tk.TclError:
+                pass
+            self._settle_after = None
+        self._save()
+        if self._tray is not None:
+            try:
+                self._tray.remove()
+            except Exception as exc:
+                log.record(type(exc).__name__)
+            self._tray = None
+        winapi.unhook()
+        self._worker.shutdown()
+        try:
+            self._graph.session.close()
+        except Exception:
+            pass
+        try:
+            self.root.quit()
+        except tk.TclError:
+            pass
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+        os._exit(0)
+
+    def _shift(self, delta):
+        month = self._month.month + delta
+        year = self._month.year
+        if month < 1:
+            month, year = 12, year - 1
+        elif month > 12:
+            month, year = 1, year + 1
+        self._layout = "month"
+        self._month = date(year, month, 1)
+        today = date.today()
+        selected = today if (today.year, today.month) == (year, month) else self._month
+        self._calendar.note_layout("month")
+        self._calendar.note_month(year, month, selected)
+        start, end = self._bounds()
+        if self._restore_cached(start, end):
+            return
+        self._load("refresh", clear=True, hwnd=self._calendar.hwnd)
+
+    def _switch_layout(self):
+        """Up Next <-> month. Instant when the loaded or cached range covers the view."""
+        self._layout = "upnext" if self._layout == "month" else "month"
+        self._calendar.note_layout(self._layout)
+        if self._layout == "month":
+            today = date.today()
+            self._month = today.replace(day=1)
+            self._calendar.note_month(today.year, today.month, today)
+        self._save()
+        start, end = self._bounds()
+        if self._restore_cached(start, end):
+            return
+        self._load("refresh", clear=False, hwnd=self._calendar.hwnd)
+
+    def _jump_today(self):
+        """Return to today's month and select today (instant when cached)."""
+        today = date.today()
+        self._month = today.replace(day=1)
+        self._calendar.note_month(today.year, today.month, today)
+        start, end = self._bounds()
+        if self._restore_cached(start, end):
+            return
+        self._load("refresh", clear=False, hwnd=self._calendar.hwnd)
+
+    def _toggle(self, calendar_id, shown):
+        if shown:
+            self._hidden.discard(calendar_id)
+        else:
+            self._hidden.add(calendar_id)
+        self._cal_cache.clear()
+        self._calendar.set_hidden(self._hidden)
+        self._save()
+        if shown:
+            self._load("refresh", clear=False, hwnd=self._calendar.hwnd)
+
+    def _retry(self):
+        self._load("refresh", clear=not self._have, hwnd=self._calendar.hwnd, with_tasks=False)
+
+    def _retry_tasks(self):
+        self._load("refresh", clear=not self._tasks_ok, hwnd=self._todo.hwnd, with_tasks=True, tasks_only=True)
+
+    def _pick_list(self, list_id):
+        if list_id == self._list_id:
+            return
+        self._list_id = list_id
+        self._save()
+        self._todo.show_loading(True)
+        self._load("refresh", clear=True, hwnd=self._todo.hwnd, with_tasks=True, tasks_only=True)
+
+    def _load(self, mode, clear, hwnd, with_tasks=False, tasks_only=False, background=False):
+        if self._exiting:
+            return
+        do_cal = not tasks_only
+        do_tasks = bool(with_tasks or tasks_only)
+        if background:
+            if do_cal and self._cal_busy:
+                do_cal = False
+            if do_tasks and self._task_busy:
+                do_tasks = False
+            if not do_cal and not do_tasks:
+                return
+        cal_gen = task_gen = None
+        cal_bounds = None
+        if do_cal:
+            self._cal_gen += 1
+            cal_gen = self._cal_gen
+            self._cal_busy = True
+            self._cal_at = time.monotonic()
+            cal_bounds = self._bounds()
+            if clear:
+                self._outlook = None
+                self._google_view = None
+                self._cal_range = None
+        if do_tasks:
+            self._task_gen += 1
+            task_gen = self._task_gen
+            self._task_busy = True
+            self._task_at = time.monotonic()
+        if mode == "interactive":
+            self._calendar.show_signing_in()
+            self._todo.show_signing_in()
+        else:
+            if do_cal and (clear or not self._have):
+                self._calendar.show_loading(clear)
+            if do_tasks and (clear or not self._tasks_ok):
+                self._todo.show_loading(clear)
+
+        def work():
+            if mode == "interactive":
+                token = self._auth.interactive_token(hwnd)
+            elif mode == "startup":
+                token = self._auth.startup_token(hwnd)
+            else:
+                token = self._auth.silent_token()
+            if not token:
+                if mode == "refresh":
+                    log.record("auth")
+                return ("out",)
+            name = self._auth.account_name()
+            cal = None
+            google = None
+            if do_cal:
+                start, end = cal_bounds
+                hidden = set(self._hidden)
+                pulled = self._pull(token, start, end, hidden)
+                if pulled[0] == "out":
+                    if mode == "refresh":
+                        log.record("auth")
+                    return ("out",)
+                cal = pulled
+                if pulled[0] == "ok" and pulled[1] is not None and self._google.refresh:
+                    # Show Outlook events right away instead of sitting on "Loading..." while Google fetches.
+                    self._worker.post(
+                        lambda _v, _e, g=cal_gen, n=name, ld=pulled[1], b=cal_bounds: self._show_partial_outlook(
+                            g, n, ld, b
+                        )
+                    )
+                try:
+                    google = self._google.fetch(start, end, hidden, reuse_list=True)
+                except Exception:
+                    log.record("google_error", 0)
+                    google = Fetch("error")
+            tasks = None
+            if do_tasks:
+                task_load, task_status, task_retry = self._task_pull(token)
+                if task_status == 401:
+                    if mode == "refresh":
+                        log.record("auth")
+                    return ("out",)
+                tasks = (task_load, task_status, task_retry)
+            return ("in", name, cal, tasks, google)
+
+        g_gen = self._g_gen
+
+        def done(value, error):
+            if self._exiting:
+                return
+            current_cal, current_task = self._load_current(do_cal, cal_gen, do_tasks, task_gen)
+            if not current_cal and not current_task:
+                return
+            if error:
+                log.record(error if log.safe_kind(error) else "error")
+                if current_cal:
+                    self._finish_calendar(cal_gen, "err", None, clear, 0, None)
+                if current_task:
+                    self._finish_tasks(task_gen, None, 0, None)
+                return
+            if not value or value[0] == "out":
+                if current_cal:
+                    self._cal_busy = False
+                if current_task:
+                    self._task_busy = False
+                self._show_signed_out()
+                return
+            _tag, name, cal, tasks, google = value
+            was_out = self._signed_out
+            self._signed_in = True
+            self._signed_out = False
+            self._calendar.set_session(True, name)
+            self._todo.set_session(True, name)
+            if was_out:
+                self._save()
+            if current_cal:
+                if g_gen == self._g_gen:
+                    self._google_view = next_google(self._google_view, google, clear)
+                    self._calendar.set_google(self._google_menu_state())
+                    google_for_timer = google
+                else:
+                    google_for_timer = None
+                if cal is None:
+                    kind, loaded, status, retry = "err", None, 0, None
+                else:
+                    kind, loaded, status, retry = cal
+                self._finish_calendar(
+                    cal_gen, kind, loaded, clear, status, retry, google_for_timer, cal_bounds
+                )
+            if current_task and tasks is not None:
+                task_load, status, retry = tasks
+                self._finish_tasks(task_gen, task_load, status, retry)
+
+        self._worker.submit(work, done)
+
+    def _show_calendar(self, kind, loaded, clear):
+        if loaded is not None and kind in ("ok", "stale"):
+            if kind == "ok":
+                self._updated = datetime.now().astimezone()
+            self._have = True
+            when = self._updated or datetime.now().astimezone()
+            self._calendar.show_data(
+                loaded.calendars,
+                loaded.events,
+                when,
+                kind == "stale",
+                self._layout,
+                self._hidden,
+            )
+            return
+        if self._have and not clear:
+            self._calendar.show_offline(self._updated)
+            return
+        self._have = False
+        self._calendar.show_error()
+
+    def _show_tasks(self, task_load):
+        if task_load is None:
+            if self._tasks_ok:
+                self._todo.show_offline(self._tasks_updated)
+                return
+            self._todo.show_error()
+            return
+        self._tasks_ok = True
+        self._tasks_updated = datetime.now().astimezone()
+        changed = task_load.list_id != self._list_id
+        self._list_id = task_load.list_id
+        self._todo.show_tasks(task_load.lists, task_load.tasks, task_load.list_id)
+        if changed and task_load.list_id:
+            self._save()
+
+    def _task_pull(self, token):
+        loaded, status = self._graph.load_tasks(token, self._list_id, reuse_list=True)
+        retry = getattr(self._graph, "retry_after", None)
+        if status == 401:
+            token = self._auth.silent_token(force_refresh=True)
+            if not token:
+                return None, 401, retry
+            loaded, status = self._graph.load_tasks(token, self._list_id, reuse_list=True)
+            retry = getattr(self._graph, "retry_after", None)
+        return loaded, status, retry
+
+    def _add_task(self, temp_id, title):
+        if not self._list_id:
+            self._todo.drop(temp_id)
+            self._todo.note("Couldn't save")
+            return
+        self._edits += 1
+
+        def work():
+            token = self._auth.silent_token()
+            if not token:
+                return ("out", temp_id, 0, None)
+            status, task = self._graph.create_task(token, self._list_id, title)
+            if status == 401:
+                token = self._auth.silent_token(force_refresh=True)
+                if not token:
+                    return ("out", temp_id, 401, None)
+                status, task = self._graph.create_task(token, self._list_id, title)
+            return ("add", temp_id, status, task)
+
+        def done(value, error):
+            self._edits = max(0, self._edits - 1)
+            if error or not value or value[0] == "out" or value[3] is None:
+                self._todo.drop(temp_id)
+                self._todo.note("Couldn't save")
+                return
+            follow = self._todo.swapped(value[1], value[3])
+            if follow == "done":
+                self._complete_task(value[3].id, True)
+            elif follow == "drop":
+                task = value[3]
+                self._remove_task(task, 0)
+            if self._edits == 0:
+                self._arm("edit", config.EDIT_SETTLE_SEC)
+
+        self._worker.submit(work, done)
+
+    def _rename_task(self, task_id, title, previous):
+        self._edits += 1
+
+        def work():
+            token = self._auth.silent_token()
+            if not token:
+                return 0
+            status = self._graph.update_task(token, self._list_id, task_id, {"title": title})
+            if status == 401:
+                token = self._auth.silent_token(force_refresh=True)
+                if not token:
+                    return 401
+                status = self._graph.update_task(token, self._list_id, task_id, {"title": title})
+            return status
+
+        def done(value, error):
+            self._edits = max(0, self._edits - 1)
+            if error or not value or not _saved(value):
+                self._todo.reject_rename(task_id, previous)
+                self._todo.note("Couldn't save")
+                return
+            if self._edits == 0:
+                self._arm("edit", config.EDIT_SETTLE_SEC)
+
+        self._worker.submit(work, done)
+
+    def _set_task_importance(self, task_id, important, previous):
+        if str(task_id).startswith("local-") or not self._list_id:
+            return
+        level = "high" if important else "normal"
+        self._edits += 1
+
+        def work():
+            token = self._auth.silent_token()
+            if not token:
+                return 0
+            status = self._graph.update_task(
+                token, self._list_id, task_id, {"importance": level}
+            )
+            if status == 401:
+                token = self._auth.silent_token(force_refresh=True)
+                if not token:
+                    return 401
+                status = self._graph.update_task(
+                    token, self._list_id, task_id, {"importance": level}
+                )
+            return status
+
+        def done(value, error):
+            self._edits = max(0, self._edits - 1)
+            if error or not value or not _saved(value):
+                self._todo.reject_important(task_id, previous)
+                self._todo.note("Couldn't save")
+                return
+            if self._edits == 0:
+                self._arm("edit", config.EDIT_SETTLE_SEC)
+
+        self._worker.submit(work, done)
+
+    def _complete_task(self, task_id, completed):
+        if str(task_id).startswith("local-"):
+            return
+        status_name = "completed" if completed else "notStarted"
+        self._edits += 1
+
+        def work():
+            token = self._auth.silent_token()
+            if not token:
+                return 0
+            status = self._graph.update_task(
+                token, self._list_id, task_id, {"status": status_name}
+            )
+            if status == 401:
+                token = self._auth.silent_token(force_refresh=True)
+                if not token:
+                    return 401
+                status = self._graph.update_task(
+                    token, self._list_id, task_id, {"status": status_name}
+                )
+            return status
+
+        def done(value, error):
+            self._edits = max(0, self._edits - 1)
+            if completed and (error or not value or not _saved(value)):
+                self._todo.fail_complete(task_id)
+                return
+            if self._edits == 0:
+                self._arm("edit", config.EDIT_SETTLE_SEC)
+
+        self._worker.submit(work, done)
+
+    def _remove_task(self, task, index):
+        if str(task.id).startswith("local-"):
+            return
+        self._edits += 1
+
+        def work():
+            token = self._auth.silent_token()
+            if not token:
+                return 0
+            status = self._graph.remove_task(token, self._list_id, task.id)
+            if status == 401:
+                token = self._auth.silent_token(force_refresh=True)
+                if not token:
+                    return 401
+                status = self._graph.remove_task(token, self._list_id, task.id)
+            return status
+
+        def done(value, error):
+            self._edits = max(0, self._edits - 1)
+            if error or not value or value not in (200, 204):
+                self._todo.restore(task, index)
+                self._todo.note("Couldn't delete")
+                return
+            if self._edits == 0:
+                self._arm("edit", config.EDIT_SETTLE_SEC)
+
+        self._worker.submit(work, done)
+
+    def _pull(self, token, start, end, hidden):
+        loaded, status = self._graph.load(token, hidden, start, end)
+        retry = getattr(self._graph, "retry_after", None)
+        if status == 401:
+            token = self._auth.silent_token(force_refresh=True)
+            if not token:
+                return "out", None, 401, retry
+            loaded, status = self._graph.load(token, hidden, start, end)
+            retry = getattr(self._graph, "retry_after", None)
+        if loaded is None:
+            return "err", None, status, retry
+        shown = [item for item in loaded.calendars if item.id not in hidden]
+        if shown and not loaded.events and len(loaded.failed) >= len(shown):
+            return "err", None, status, retry
+        return "ok", loaded, status, retry
+
+    def _bounds(self):
+        today = date.today()
+        if self._layout == "upnext":
+            return month_fetch_bounds_naive(today.year, today.month, today)
+        return month_fetch_bounds_naive(self._month.year, self._month.month, today)
+
+    def _covers_bounds(self, start, end):
+        if not self._have or self._cal_range is None:
+            return False
+        loaded_start, loaded_end = self._cal_range
+        return loaded_start <= start and loaded_end >= end
+
+    def _restore_cached(self, start, end):
+        """Show already-loaded or cached events for this range with zero network wait."""
+        if self._covers_bounds(start, end):
+            self._calendar.redraw()
+            return True
+        cache = getattr(self, "_cal_cache", None)
+        if not cache:
+            return False
+        for (c_start, c_end), (outlook, google_view, updated) in list(cache.items()):
+            if c_start <= start and c_end >= end:
+                self._cal_gen += 1
+                self._cal_busy = False
+                self._outlook = outlook
+                self._google_view = google_view
+                self._cal_range = (c_start, c_end)
+                self._updated = updated
+                show_kind, view = present(outlook is not None, outlook, google_view)
+                if view is not None:
+                    self._show_calendar(show_kind, view, clear=False)
+                    return True
+        return False
+
+    def _remember_range(self, bounds, outlook, google_view):
+        if bounds is None or (outlook is None and google_view is None):
+            return
+        cache = getattr(self, "_cal_cache", None)
+        if cache is None:
+            return
+        cache[bounds] = (outlook, google_view, self._updated or datetime.now().astimezone())
+        while len(cache) > 6:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+
+    def _show_partial_outlook(self, gen, name, loaded, bounds):
+        """Render Outlook events immediately while Google calendars finish loading."""
+        if self._exiting or gen != self._cal_gen:
+            return
+        self._signed_in = True
+        self._signed_out = False
+        self._calendar.set_session(True, name)
+        self._todo.set_session(True, name)
+        self._outlook = loaded
+        self._cal_range = bounds
+        show_kind, view = present(True, self._outlook, self._google_view)
+        self._show_calendar(show_kind, view, clear=False)
+
+
+    def _load_current(self, do_cal, cal_gen, do_tasks, task_gen):
+        """A load applies only while its generation is still the latest."""
+        current_cal = bool(do_cal) and cal_gen == self._cal_gen
+        current_task = bool(do_tasks) and task_gen == self._task_gen
+        return current_cal, current_task
+
+    def _show_signed_out(self):
+        # An in-flight load must not finish and sign the cards back in.
+        self._cal_gen += 1
+        self._task_gen += 1
+        self._signed_in = False
+        self._cal_busy = False
+        self._task_busy = False
+        self._have = False
+        self._cal_range = None
+        if hasattr(self, "_cal_cache"):
+            self._cal_cache.clear()
+        if hasattr(self, "_graph"):
+            self._graph.clear_cache()
+        if hasattr(self, "_google"):
+            self._google.clear_cache()
+        self._tasks_ok = False
+        self._cancel_refresh()
+        self._calendar.set_session(False, None)
+        self._todo.set_session(False, None)
+        self._calendar.show_signed_out()
+        self._todo.show_signed_out()
+
+    def _on_focus(self, which, event):
+        if not self._ready or self._exiting or not self._signed_in:
+            return
+        card = self._calendar if which == "calendar" else self._todo
+        entry = getattr(card, "entry", None)
+        if event.widget not in (card, card.canvas, entry):
+            return
+        if winapi.session_locked():
+            return
+        pending = self._edits or self._todo.has_pending_edit()
+        if which != "calendar" and pending:
+            return
+        last = self._cal_at if which == "calendar" else self._task_at
+        if not schedule.focus_due(last, time.monotonic(), config.FOCUS_REFRESH_SEC):
+            return
+        self._load(
+            "refresh", clear=False, hwnd=card.hwnd,
+            with_tasks=which != "calendar", tasks_only=which != "calendar", background=True,
+        )
+
+    def _tick_calendar(self):
+        self._refresh_after["calendar"] = None
+        self._timed("calendar")
+
+    def _tick_tasks(self):
+        self._refresh_after["tasks"] = None
+        self._timed("tasks")
+
+    def _tick_edit(self):
+        self._refresh_after["edit"] = None
+        self._timed("edit")
+
+    def _timed(self, which):
+        if self._exiting or not self._signed_in:
+            return
+        if which == "calendar" and not getattr(self, "_calendar_shown", True):
+            self._arm("calendar", config.CALENDAR_REFRESH_SEC)
+            return
+        if which == "tasks" and not getattr(self, "_todo_shown", True):
+            self._arm("tasks", config.TASK_REFRESH_SEC)
+            return
+        if winapi.session_locked():
+            interval = config.CALENDAR_REFRESH_SEC if which == "calendar" else config.TASK_REFRESH_SEC
+            self._arm(which, interval)
+            return
+        if which != "calendar" and (self._edits or self._todo.has_pending_edit()):
+            self._arm(which, config.EDIT_SETTLE_SEC)
+            return
+        tasks = which != "calendar"
+        self._load(
+            "refresh", clear=False,
+            hwnd=self._todo.hwnd if tasks else self._calendar.hwnd,
+            with_tasks=tasks, tasks_only=tasks, background=True,
+        )
+
+    def _arm(self, which, seconds):
+        if self._exiting:
+            return
+        token = self._refresh_after.get(which)
+        if token is not None:
+            try:
+                self.root.after_cancel(token)
+            except tk.TclError:
+                pass
+        callback = {"calendar": self._tick_calendar, "tasks": self._tick_tasks, "edit": self._tick_edit}[which]
+        self._refresh_after[which] = self.root.after(max(1, int(seconds * 1000)), callback)
+
+    def _cancel_refresh(self):
+        for which, token in list(self._refresh_after.items()):
+            if token is None:
+                continue
+            try:
+                self.root.after_cancel(token)
+            except tk.TclError:
+                pass
+            self._refresh_after[which] = None
+
+    def _finish_calendar(
+        self, gen, kind, loaded, clear, status, retry_after, google=None, bounds=None
+    ):
+        if gen != self._cal_gen:
+            return
+        self._cal_busy = False
+        self._cal_at = time.monotonic()
+        outlook_ok = kind == "ok" and loaded is not None
+        if outlook_ok:
+            self._outlook = loaded
+        elif clear:
+            self._outlook = None
+        show_kind, view = present(outlook_ok, self._outlook, self._google_view)
+        if view is not None and show_kind in ("ok", "stale") and bounds is not None:
+            self._cal_range = bounds
+        self._show_calendar(show_kind, view, clear)
+        if view is not None and show_kind in ("ok", "stale") and bounds is not None:
+            self._remember_range(bounds, self._outlook, self._google_view)
+        if not self._signed_in or self._exiting:
+            return
+        delay, self._cal_fails = calendar_wait(
+            outlook_ok,
+            google,
+            self._cal_fails,
+            status,
+            retry_after,
+            config.CALENDAR_REFRESH_SEC,
+        )
+        self._arm("calendar", delay)
+
+    def _finish_tasks(self, gen, loaded, status, retry_after):
+        if gen != self._task_gen:
+            return
+        self._task_busy = False
+        self._task_at = time.monotonic()
+        ok = loaded is not None
+        self._show_tasks(loaded)
+        if not self._signed_in or self._exiting:
+            return
+        delay, self._task_fails = schedule.next_delay(
+            ok, self._task_fails, status, retry_after, config.TASK_REFRESH_SEC
+        )
+        self._arm("tasks", delay)
+
+    def _schedule(self, delay_ms, fn):
+        self.root.after(delay_ms, fn)
+
+    def _calendar_moved(self, dx, dy, finished):
+        if self._stacked and (dx or dy):
+            self._todo.nudge(dx, dy)
+        if finished:
+            self._remember()
+            self._save()
+
+    def _todo_moved(self, dx, dy, finished):
+        if not finished:
+            return
+        self._stacked = False
+        self._sync_stack_menu()
+        self._remember()
+        self._save()
+
+    def _stack_cards(self):
+        """Snap the To Do card back under the Calendar card and resume stacking."""
+        self._stacked = True
+        self._place_stacked_todo()
+        self._sync_stack_menu()
+        self._remember()
+        self._save()
+        winapi.restack_desktop()
+
+    def _sync_stack_menu(self):
+        can_stack = not self._stacked
+        self._calendar.set_can_stack(can_stack)
+        self._todo.set_can_stack(can_stack)
+
+    def _follow_height(self):
+        if not self._stacked:
+            self._remember()
+            return
+        self._place_stacked_todo()
+        self._remember()
+        winapi.restack_desktop()
+
+    def _remember(self):
+        self._origins = (
+            (self._calendar.winfo_x(), self._calendar.winfo_y()),
+            (self._todo.winfo_x(), self._todo.winfo_y()),
+        )
+        self._sizes = (
+            (self._calendar.width, self._calendar.height),
+            (self._todo.width, self._todo.height),
+        )
+
+    def _google_menu_state(self):
+        return self._google.menu_state(self._google_connecting)
+
+    def _on_google_menu(self):
+        if self._exiting or self._google_connecting:
+            return
+        if self._google.refresh:
+            self._disconnect_google()
+            return
+        self._connect_google()
+
+    def _connect_google(self):
+        if self._google.client() is None:
+            self._calendar.set_google(None)
+            return
+        self._google_connecting = True
+        self._calendar.set_google("connecting")
+        if not self._google.start_connect(self._worker.post, self._connect_done):
+            self._google_connecting = False
+            self._calendar.set_google(self._google_menu_state())
+
+    def _connect_done(self, token):
+        """Tk thread. The browser thread only posted the refresh token, or None."""
+        self._google_connecting = False
+        if self._exiting:
+            return
+        if not isinstance(token, str) or not token:
+            self._calendar.set_google(self._google_menu_state())
+            return
+        try:
+            self._google.remember(token)
+        except OSError:
+            log.record("google_token", 0)
+            self._calendar.set_google(self._google_menu_state())
+            return
+        self._g_gen += 1
+        self._cal_cache.clear()
+        self._calendar.set_google(self._google_menu_state())
+        if self._signed_in:
+            self._load("refresh", clear=False, hwnd=self._calendar.hwnd)
+
+    def _disconnect_google(self):
+        """Drop Google locally at once. Revocation runs on the worker and may fail."""
+        self._g_gen += 1
+        self._cal_cache.clear()
+        token = self._google.refresh
+        self._google.clear()
+        self._google_view = None
+        self._calendar.set_google(self._google_menu_state())
+        self._calendar.drop_google()
+        if token:
+            self._worker.submit(lambda: self._google.revoke(token), lambda _value, _error: None)
+
+    def _save(self):
+        try:
+            state.save(
+                self._state_path,
+                state.State(
+                    hidden_calendars=tuple(sorted(self._hidden)),
+                    list_id=self._list_id,
+                    stacked=self._stacked,
+                    calendar=(self._calendar.winfo_x(), self._calendar.winfo_y()),
+                    todo=(self._todo.winfo_x(), self._todo.winfo_y()),
+                    show_calendar=self._calendar_shown,
+                    show_todo=self._todo_shown,
+                    signed_out=self._signed_out,
+                    layout=self._layout,
+                    glass=self._glass,
+                ),
+            )
+        except OSError:
+            return
+
+
+def _saved(status):
+    return isinstance(status, int) and 200 <= status < 300
+
+
+def main():
+    holder = {}
+
+    def on_show():
+        app = holder.get("app")
+        if app is not None:
+            app._worker.post(lambda _value, _error: app.show_cards())
+
+    if not winapi.claim_instance(on_show):
+        return
+    winapi.set_app_user_model_id()
+    winapi.set_dpi_aware()
+    scale = winapi.dpi_scale()
+    theme.apply("light" if winapi.apps_use_light_theme() else "dark")
+    root = tk.Tk()
+    root.withdraw()
+    root.title("DeskWidgets")
+    try:
+        root.iconbitmap(winapi.icon_path())
+    except tk.TclError:
+        pass
+    app = App(root, scale)
+    holder["app"] = app
+    winapi.watch_personalize(
+        lambda: app._worker.post(lambda _value, _error: app.follow_windows_theme())
+    )
+    root.after(0, app.start)
+    root.mainloop()

@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+
+# Local notes and editor/agent folders
+CLAUDE.md
+AGENTS.md
+PLAN.md
+DESIGN.md
+.claude/
+.cursor/
+
+# Runtime files, in case one is copied into the repo
+google_client.json
+client_secret*.json
+google_token.bin
+*.tmp
+state.json
+log.txt
+log.txt.*

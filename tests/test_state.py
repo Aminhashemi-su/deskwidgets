@@ -1,0 +1,139 @@
+"""state.json load and the atomic save. No network."""
+
+import json
+import os
+import tempfile
+import unittest
+
+from deskwidgets.state import State, load, save
+
+
+class StateTests(unittest.TestCase):
+    def test_missing_and_corrupt_files_mean_defaults(self):
+        missing = load(os.path.join(tempfile.gettempdir(), "desk-missing-state.json"))
+        self.assertEqual(missing.hidden_calendars, ())
+        self.assertIsNone(missing.list_id)
+        self.assertTrue(missing.stacked)
+        self.assertIsNone(missing.calendar)
+        self.assertTrue(missing.show_calendar)
+        self.assertTrue(missing.show_todo)
+        self.assertFalse(missing.signed_out)
+        self.assertEqual(missing.layout, "upnext")
+        self.assertTrue(missing.glass)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{")
+            broken = load(path)
+            self.assertIsNone(broken.list_id)
+            self.assertTrue(broken.stacked)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("[]")
+            self.assertTrue(load(path).stacked)
+
+    def test_round_trip_keeps_ids_and_drops_the_temp_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "DeskWidgets", "state.json")
+            save(
+                path,
+                State(
+                    hidden_calendars=("cal-b", "cal-a", "cal-b"),
+                    list_id="list-1",
+                    stacked=False,
+                    calendar=(10, 20),
+                    todo=(10, 400),
+                    show_calendar=False,
+                    show_todo=True,
+                ),
+            )
+            self.assertFalse(os.path.exists(path + ".tmp"))
+            loaded = load(path)
+            self.assertEqual(loaded.hidden_calendars, ("cal-b", "cal-a"))
+            self.assertEqual(loaded.list_id, "list-1")
+            self.assertFalse(loaded.stacked)
+            self.assertEqual(loaded.calendar, (10, 20))
+            self.assertEqual(loaded.todo, (10, 400))
+            self.assertFalse(loaded.show_calendar)
+            self.assertTrue(loaded.show_todo)
+            self.assertFalse(loaded.signed_out)
+            with open(path, encoding="utf-8") as handle:
+                raw = json.load(handle)
+            self.assertEqual(
+                set(raw),
+                {
+                    "hidden_calendars",
+                    "list_id",
+                    "stacked",
+                    "calendar",
+                    "todo",
+                    "show_calendar",
+                    "show_todo",
+                    "signed_out",
+                    "layout",
+                    "glass",
+                },
+            )
+            self.assertIs(raw["glass"], True)
+            self.assertEqual(raw["layout"], "upnext")
+
+    def test_glass_round_trips_and_a_missing_or_bad_key_means_on(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            save(path, State(glass=False))
+            self.assertFalse(load(path).glass)
+            for raw in ({}, {"glass": "no"}, {"glass": 0}):
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(raw, handle)
+                self.assertTrue(load(path).glass)
+
+    def test_the_layout_round_trips_and_a_bad_one_means_up_next(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            save(path, State(layout="month"))
+            self.assertEqual(load(path).layout, "month")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"layout": "agenda"}, handle)
+            self.assertEqual(load(path).layout, "upnext")
+
+    def test_a_bad_field_falls_back_without_dropping_the_rest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "hidden_calendars": [1, "ok", ""],
+                        "list_id": 5,
+                        "stacked": "yes",
+                        "calendar": ["x", 2],
+                        "todo": [3],
+                        "show_calendar": "no",
+                        "show_todo": 0,
+                    },
+                    handle,
+                )
+            loaded = load(path)
+            self.assertEqual(loaded.hidden_calendars, ("ok",))
+            self.assertIsNone(loaded.list_id)
+            self.assertTrue(loaded.stacked)
+            self.assertIsNone(loaded.calendar)
+            self.assertIsNone(loaded.todo)
+            self.assertTrue(loaded.show_calendar)
+            self.assertTrue(loaded.show_todo)
+
+    def test_an_older_file_without_visibility_shows_both_cards(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "hidden_calendars": [],
+                        "list_id": None,
+                        "stacked": True,
+                        "calendar": None,
+                        "todo": None,
+                    },
+                    handle,
+                )
+            loaded = load(path)
+            self.assertTrue(loaded.show_calendar)
+            self.assertTrue(loaded.show_todo)
