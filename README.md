@@ -64,3 +64,7 @@ The app signs in with a personal Microsoft account. The client ID in `deskwidget
 Amin Hashemi · [aminhashemi.com](https://aminhashemi.com) · [LinkedIn](https://www.linkedin.com/in/aminhashemi)
 
 More about this project: [aminhashemi.com/projects/deskwidgets](https://aminhashemi.com/projects/deskwidgets)
+
+## License
+
+MIT. See [LICENSE](LICENSE).
