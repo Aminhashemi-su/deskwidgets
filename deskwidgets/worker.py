@@ -7,7 +7,7 @@ never imports concurrent.futures or logging (~3.9 MB saved).
 import threading
 from queue import Empty, Queue
 
-from deskwidgets import winapi
+from deskwidgets import log, winapi
 
 _STOP = object()
 
@@ -36,14 +36,25 @@ class Worker:
         self._enqueue(done, None, None)
 
     def drain(self):
-        while True:
-            with self._lock:
+        try:
+            while True:
+                with self._lock:
+                    try:
+                        done, value, error = self._queue.get_nowait()
+                    except Empty:
+                        self._draining = False
+                        return
+                # One failing callback must not stop the queue: _draining would stay
+                # True and no later result, tray command, or theme switch would run.
                 try:
-                    done, value, error = self._queue.get_nowait()
-                except Empty:
-                    self._draining = False
-                    return
-            done(value, error)
+                    done(value, error)
+                except Exception as exc:
+                    log.record(log.error_kind(exc))
+        except BaseException:
+            # KeyboardInterrupt/SystemExit: let it through, but let the next item restart draining.
+            with self._lock:
+                self._draining = False
+            raise
 
     def shutdown(self):
         with self._lock:
@@ -65,6 +76,7 @@ class Worker:
             except Exception as exc:
                 value = None
                 error = type(exc).__name__
+                log.record(log.error_kind(exc))
             self._enqueue(done, value, error)
 
     def _enqueue(self, done, value, error):

@@ -12,7 +12,7 @@ from deskwidgets.cards.calendar_card import CalendarCard
 from deskwidgets.cards.todo_card import TodoCard
 from deskwidgets.googlecal import Fetch, GoogleCal, calendar_wait, next_google, present
 from deskwidgets.graph import Graph
-from deskwidgets.model import month_fetch_bounds_naive, up_next_bounds_naive
+from deskwidgets.model import apply_task_order, month_fetch_bounds_naive, up_next_bounds_naive
 from deskwidgets.worker import Worker
 
 
@@ -36,6 +36,7 @@ class App:
         self._hidden = set(saved.hidden_calendars)
         self._stacked = saved.stacked
         self._list_id = saved.list_id
+        self._task_order = dict(saved.task_order)
         self._calendar_shown = saved.show_calendar
         self._todo_shown = saved.show_todo
         self._signed_out = saved.signed_out
@@ -124,6 +125,7 @@ class App:
             glass=self._glass,
             fonts=fonts,
             on_important=self._set_task_importance,
+            on_reorder=self._reorder_tasks,
         )
         self._calendar.on_moved = self._calendar_moved
         self._todo.on_moved = self._todo_moved
@@ -301,6 +303,7 @@ class App:
         """Forget the account. A restart stays signed out until Sign in is clicked."""
         self._show_signed_out()
         self._signed_out = True
+        self._task_order.clear()
         self._save()
         self._worker.submit(self._auth.sign_out, lambda _value, _error: None)
 
@@ -530,7 +533,7 @@ class App:
             if not current_cal and not current_task:
                 return
             if error:
-                log.record(error if log.safe_kind(error) else "error")
+                # The worker already logged the error with its location.
                 if current_cal:
                     self._finish_calendar(cal_gen, "err", None, clear, 0, None)
                 if current_task:
@@ -603,9 +606,31 @@ class App:
         self._tasks_updated = datetime.now().astimezone()
         changed = task_load.list_id != self._list_id
         self._list_id = task_load.list_id
-        self._todo.show_tasks(task_load.lists, task_load.tasks, task_load.list_id)
-        if changed and task_load.list_id:
+        saved_ids = self._task_order.get(task_load.list_id)
+        ordered = apply_task_order(task_load.tasks, saved_ids)
+        pruned = False
+        if saved_ids:
+            live = {task.id for task in task_load.tasks}
+            kept = tuple(tid for tid in saved_ids if tid in live)
+            if kept != saved_ids:
+                if kept:
+                    self._task_order[task_load.list_id] = kept
+                else:
+                    self._task_order.pop(task_load.list_id, None)
+                pruned = True
+        self._todo.set_has_custom_order(bool(self._task_order.get(task_load.list_id)))
+        self._todo.show_tasks(task_load.lists, ordered, task_load.list_id)
+        if (changed and task_load.list_id) or pruned:
             self._save()
+
+    def _reorder_tasks(self, list_id, ordered_ids):
+        if not list_id:
+            return
+        if ordered_ids:
+            self._task_order[list_id] = tuple(ordered_ids)
+        else:
+            self._task_order.pop(list_id, None)
+        self._save()
 
     def _task_pull(self, token):
         loaded, status = self._graph.load_tasks(token, self._list_id, reuse_list=True)
@@ -1115,6 +1140,7 @@ class App:
                     signed_out=self._signed_out,
                     layout=self._layout,
                     glass=self._glass,
+                    task_order=self._task_order,
                 ),
             )
         except OSError:
@@ -1140,6 +1166,8 @@ def main():
     scale = winapi.dpi_scale()
     theme.apply("light" if winapi.apps_use_light_theme() else "dark")
     root = tk.Tk()
+    # Under pythonw stderr is None, so Tk's default report is lost. Log the type and line only.
+    root.report_callback_exception = lambda _type, exc, _tb: log.record(log.error_kind(exc))
     root.withdraw()
     root.title("DeskWidgets")
     try:

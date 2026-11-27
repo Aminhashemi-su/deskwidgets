@@ -29,6 +29,31 @@ def safe_request_id(value):
     return isinstance(value, str) and _REQUEST_ID.fullmatch(value) is not None
 
 
+_PACKAGE = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+_SKIP = frozenset(("worker", "log"))
+
+
+def error_kind(exc):
+    """Error type plus the innermost line of our own code, e.g. TypeError_auth_72.
+
+    Only a file name and a line number are added. No message text or values.
+    """
+    name = re.sub(r"[^A-Za-z0-9_]", "", type(exc).__name__) or "error"
+    where = None
+    tb = exc.__traceback__
+    while tb is not None:
+        path_ = os.path.normcase(os.path.abspath(tb.tb_frame.f_code.co_filename))
+        module = os.path.splitext(os.path.basename(path_))[0]
+        if path_.startswith(_PACKAGE + os.sep) and module not in _SKIP:
+            where = (re.sub(r"[^A-Za-z0-9_]", "", module), tb.tb_lineno)
+        tb = tb.tb_next
+    if where is None:
+        return name[:41] if name[0].isalpha() else "error"
+    suffix = "_{0}_{1}".format(*where)
+    kind = name[: max(1, 41 - len(suffix))] + suffix
+    return kind if safe_kind(kind) else (name[:41] if safe_kind(name[:41]) else "error")
+
+
 def record(kind, status=None, request_id=None, now=None, file=None, limit=_LIMIT):
     """Append one line. A bad kind is dropped. A bad request id is omitted."""
     if not safe_kind(kind):

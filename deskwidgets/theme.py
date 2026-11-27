@@ -42,7 +42,7 @@ WHITE = "#FFFFFF"
 
 _current = "light"
 
-# Segoe Fluent Icons (private use area).
+# Segoe Fluent Icons (private use).
 CHEVRON_LEFT = "\uE76B"
 CHEVRON_RIGHT = "\uE76C"
 CHEVRON_DOWN = "\uE70D"
@@ -54,6 +54,8 @@ CLOSE = "\uE711"
 MORE = "\uE712"
 OPEN_APP = ""
 CHECK = "\uE73E"
+STAR = "\uE734"
+STAR_FILL = "\uE735"
 CALENDAR = "\uE787"
 CLOCK = "\uE823"
 CHECKLIST = "\uE9D5"
@@ -84,7 +86,7 @@ TASK_LIGHT = "#F2F2F7"
 
 _HAND = frozenset((
     "prev", "next", "switch", "today", "openapp", "day", "signin", "retry", "pin", "menu", "event", "more",
-    "row", "check", "close", "add", "lists", "undo", "scroll_up", "scroll_down",
+    "row", "check", "star", "close", "add", "lists", "undo", "undo_complete", "scroll_up", "scroll_down",
 ))
 
 

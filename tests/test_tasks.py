@@ -4,10 +4,10 @@ import tkinter as tk
 import unittest
 from datetime import date, datetime, timezone
 
-from deskwidgets import sprites
+from deskwidgets import sprites, theme
 from deskwidgets.cards.todo_card import TodoCard
 from deskwidgets.graph import Graph, parse_list, parse_task
-from deskwidgets.model import Task, TaskList, due_label, order_tasks, task_due_label
+from deskwidgets.model import Task, TaskList, apply_task_order, due_label, order_tasks, task_due_label
 
 
 class DueLabelTests(unittest.TestCase):
@@ -52,6 +52,21 @@ class TaskOrderTests(unittest.TestCase):
         self.assertEqual(
             [task.id for task in ordered],
             ["old", "t14", "td", "tom", "a", "b"],
+        )
+
+    def test_apply_task_order_keeps_saved_order_prepends_new_and_ignores_stale(self):
+        t1 = Task("t1", "First", None)
+        t2 = Task("t2", "Second", None)
+        t3 = Task("t3", "Third", None)
+        t_new = Task("t4", "Brand new", None)
+
+        self.assertEqual(
+            [t.id for t in apply_task_order([t1, t2, t3], None)],
+            ["t1", "t2", "t3"],
+        )
+        self.assertEqual(
+            [t.id for t in apply_task_order([t1, t2, t3, t_new], ("stale", "t3", "t1", "t2"))],
+            ["t4", "t3", "t1", "t2"],
         )
 
 
@@ -234,6 +249,7 @@ class TodoScrollTests(unittest.TestCase):
                 on_remove=noop,
                 on_hide=noop,
                 shown=False,
+                on_important=noop,
             )
             task = Task("t1", "Delete me", None)
             card.show_tasks([TaskList("L1", "Tasks", True)], [task], "L1")
@@ -242,7 +258,7 @@ class TodoScrollTests(unittest.TestCase):
             seen_actions = set()
             for x in range(16, 304):
                 action, payload = card.hit_test(x, row_y)
-                self.assertIn(action, ("check", "row", "close"), f"gap at x={x}")
+                self.assertIn(action, ("check", "row", "star", "close"), f"gap at x={x}")
                 self.assertIs(payload, task)
                 seen_actions.add(action)
                 if (action, id(payload)) != card._hot_key:
@@ -250,9 +266,11 @@ class TodoScrollTests(unittest.TestCase):
                     card._hot_payload = payload
                     card._hot_key = (action, id(payload))
                     card.redraw()
-            self.assertEqual(seen_actions, {"check", "row", "close"})
-            # Clicking close removes the task immediately and opens the undo toast.
-            card.activate("close", task)
+            self.assertEqual(seen_actions, {"check", "row", "star", "close"})
+            # Clicking star toggles importance, and clicking close removes with undo toast.
+            card.activate("star", task)
+            self.assertTrue(card._task("t1").important)
+            card.activate("close", card._task("t1"))
             self.assertEqual(card._tasks, [])
             self.assertIsNotNone(card._doomed)
             card._clear_doom()
@@ -353,3 +371,168 @@ class TodoScrollTests(unittest.TestCase):
             card.destroy()
         finally:
             root.destroy()
+
+    def test_checkbox_click_survives_jitter_and_open_add_entry(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            completed = []
+            noop = lambda *args, **kwargs: None
+            # Test at 200% DPI scaling where 4 px jitter previously cancelled clicks.
+            card = TodoCard(
+                root,
+                (640, 520),
+                (0, 0),
+                2.0,
+                on_exit=noop,
+                on_sign_in=noop,
+                on_retry=noop,
+                on_pick=noop,
+                on_add=noop,
+                on_rename=noop,
+                on_complete=lambda tid, done: completed.append((tid, done)),
+                on_remove=noop,
+                on_hide=noop,
+                shown=False,
+            )
+            task = Task("t1", "Check me", None)
+            card.show_tasks([TaskList("L1", "Tasks", True)], [task], "L1")
+
+            # Open the persistent Add entry, then click the checkbox with slight mouse drift.
+            card._begin_add()
+            self.assertIsNotNone(card._editing)
+            check_x = card.s(24)
+            check_y = card.s(50 + 22)
+            card._press(_Mouse(check_x, check_y, check_x, check_y))
+            card._drag_to(_Mouse(check_x + 8, check_y + 4, check_x + 8, check_y + 4))
+            card._release(_Mouse(check_x + 8, check_y + 4, check_x + 8, check_y + 4))
+
+            self.assertIsNone(card._editing)
+            self.assertEqual(completed, [("t1", True)])
+            self.assertIn("t1", card._fading)
+
+            # Fading row exposes an explicit "undo_complete" target and clicking reverses it.
+            actions = {hit[4] for hit in card._hits}
+            self.assertIn("undo_complete", actions)
+            card.activate("undo_complete", task)
+            self.assertEqual(completed, [("t1", True), ("t1", False)])
+            self.assertNotIn("t1", card._fading)
+            card.destroy()
+        finally:
+            root.destroy()
+
+    def test_local_task_completes_both_during_and_after_fade(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            completed = []
+            noop = lambda *args, **kwargs: None
+            card = TodoCard(
+                root,
+                (320, 260),
+                (0, 0),
+                1.0,
+                on_exit=noop,
+                on_sign_in=noop,
+                on_retry=noop,
+                on_pick=noop,
+                on_add=noop,
+                on_rename=noop,
+                on_complete=lambda tid, done: completed.append((tid, done)),
+                on_remove=noop,
+                on_hide=noop,
+                shown=False,
+            )
+            card.show_tasks([TaskList("L1", "Tasks", True)], [], "L1")
+
+            # Case 1: complete while still local, swap arrives during 2 s fade.
+            temp1 = card.push_task("Fast check")
+            card.activate("check", card._task(temp1))
+            self.assertIn(temp1, card._fading)
+            self.assertEqual(completed, [])
+            self.assertEqual(card.swapped(temp1, Task("real-1", "Fast check", None)), "done")
+            self.assertIn("real-1", card._fading)
+
+            # Case 2: complete while still local, 2 s fade finishes before swap arrives.
+            temp2 = card.push_task("Slow network")
+            card.activate("check", card._task(temp2))
+            card._step_fade(temp2, 5)
+            self.assertIsNone(card._task(temp2))
+            self.assertTrue(card.has_pending_edit())
+            self.assertEqual(card.swapped(temp2, Task("real-2", "Slow network", None)), "done")
+            self.assertNotIn(temp2, card._pending_done)
+
+            card.destroy()
+        finally:
+            root.destroy()
+
+    def test_drag_to_reorder_moves_task_and_reset_restores_default_order(self):
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            reorders = []
+            noop = lambda *args, **kwargs: None
+            card = TodoCard(
+                root,
+                (320, 260),
+                (0, 0),
+                1.0,
+                on_exit=noop,
+                on_sign_in=noop,
+                on_retry=noop,
+                on_pick=noop,
+                on_add=noop,
+                on_rename=noop,
+                on_complete=noop,
+                on_remove=noop,
+                on_hide=noop,
+                shown=False,
+                on_important=noop,
+                on_reorder=lambda lid, ids: reorders.append((lid, ids)),
+            )
+            t1 = Task("t1", "First", date(2026, 11, 24))
+            t2 = Task("t2", "Second", None, important=True)
+            t3 = Task("t3", "Third", None)
+            card.show_tasks([TaskList("L1", "Tasks", True)], [t1, t2, t3], "L1")
+
+            # Drag row 0 (t1) down past row 2 (t3).
+            start_x, start_y = 120, 50 + 22
+            drop_y = 50 + 3 * 50 - 4
+            card._press(_Mouse(start_x, start_y, start_x, start_y))
+            card._drag_to(_Mouse(start_x, drop_y, start_x, drop_y))
+            self.assertIsNotNone(card._dragging)
+            self.assertTrue(card.has_pending_edit())
+            card._release(_Mouse(start_x, drop_y, start_x, drop_y))
+
+            self.assertIsNone(card._dragging)
+            self.assertEqual([t.id for t in card._tasks], ["t2", "t3", "t1"])
+            self.assertEqual(reorders, [("L1", ("t2", "t3", "t1"))])
+
+            # Reset order restores time-sensitive task (t1) to the top and clears saved order.
+            card._reset_order()
+            self.assertEqual([t.id for t in card._tasks], ["t1", "t2", "t3"])
+            self.assertEqual(reorders[-1], ("L1", None))
+
+            # Render both dark and light themes across varied task states without error.
+            for mode in ("dark", "light"):
+                theme.apply(mode)
+                sprites.clear_cache()
+                card.apply_theme()
+                card._hot = "star"
+                card._hot_payload = t2
+                card.redraw()
+                card._hot = "close"
+                card._hot_payload = t1
+                card.redraw()
+            card.destroy()
+        finally:
+            theme.apply("light")
+            root.destroy()
+
+
+class _Mouse:
+    def __init__(self, x, y, x_root, y_root):
+        self.x = x
+        self.y = y
+        self.x_root = x_root
+        self.y_root = y_root

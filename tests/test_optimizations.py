@@ -1,9 +1,11 @@
 """Tests for resource optimizations, native WinHTTP, direct WAM auth, and menu/sprite hygiene."""
 
 import inspect
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -238,6 +240,10 @@ class DirectAuthTests(unittest.TestCase):
             mock.patch.object(pymsalruntime, "signin_silently", side_effect=lambda _p, _c, cb: cb(ok_res)),
             mock.patch.object(pymsalruntime, "read_account_by_id", side_effect=lambda _a, _c, cb: cb(_FakeReadResult(fake_account))),
             mock.patch.object(pymsalruntime, "acquire_token_silently", side_effect=lambda _p, _c, _a, cb: cb(err_res)),
+            # Without this, sign_out() calls the real broker with a fake account,
+            # which raises TypeError and writes it to the user's real log.
+            mock.patch.object(pymsalruntime, "signout_silently", side_effect=lambda _id, _c, _a, cb: cb(err_res)) as signout,
+            mock.patch.object(auth.log, "record") as record,
         ):
             client = auth.Auth()
             self.assertEqual(client.startup_token(0), "revoked-tok")
@@ -250,6 +256,8 @@ class DirectAuthTests(unittest.TestCase):
             client.sign_out()
             self.assertIsNone(client._accept(ok_res, old_gen))
             self.assertIsNone(client._access_token)
+            signout.assert_called_once()
+            record.assert_not_called()
 
 
 class CornerSpriteTests(unittest.TestCase):
@@ -451,11 +459,14 @@ class ModelAndWorkerTests(unittest.TestCase):
             fn()
 
         worker = Worker(schedule)
-        worker.submit(lambda: 1, lambda v, e: seen.append((v, e)))
-        worker.submit(lambda: (_ for _ in ()).throw(ValueError("boom")), lambda v, e: seen.append((v, e)))
-        worker.submit(lambda: 3, lambda v, e: (seen.append((v, e)), done_event.set()))
-        self.assertTrue(done_event.wait(5))
-        worker.shutdown()
+        with tempfile.TemporaryDirectory() as folder, mock.patch(
+            "deskwidgets.log.path", return_value=os.path.join(folder, "log.txt")
+        ):
+            worker.submit(lambda: 1, lambda v, e: seen.append((v, e)))
+            worker.submit(lambda: (_ for _ in ()).throw(ValueError("boom")), lambda v, e: seen.append((v, e)))
+            worker.submit(lambda: 3, lambda v, e: (seen.append((v, e)), done_event.set()))
+            self.assertTrue(done_event.wait(5))
+            worker.shutdown()
         self.assertEqual(seen, [(1, None), (None, "ValueError"), (3, None)])
 
     def test_winapi_eco_qos_and_trim_working_set(self):

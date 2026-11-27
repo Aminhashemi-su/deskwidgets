@@ -29,6 +29,7 @@ class State:
         signed_out=False,
         layout="upnext",
         glass=True,
+        task_order=None,
     ):
         self.hidden_calendars = tuple(hidden_calendars)
         self.list_id = list_id
@@ -40,6 +41,7 @@ class State:
         self.signed_out = bool(signed_out)
         self.layout = layout if layout in LAYOUTS else "upnext"
         self.glass = bool(glass)
+        self.task_order = _task_order(task_order)
 
 
 def defaults():
@@ -65,6 +67,7 @@ def load(file):
         raw.get("signed_out") if isinstance(raw.get("signed_out"), bool) else False,
         raw.get("layout") if raw.get("layout") in LAYOUTS else "upnext",
         _flag(raw.get("glass")),
+        _task_order(raw.get("task_order")),
     )
 
 
@@ -72,6 +75,7 @@ def save(file, state):
     folder = os.path.dirname(file)
     if folder:
         os.makedirs(folder, exist_ok=True)
+    order = _task_order(getattr(state, "task_order", None))
     payload = {
         "hidden_calendars": list(state.hidden_calendars),
         "list_id": state.list_id,
@@ -83,6 +87,7 @@ def save(file, state):
         "signed_out": bool(state.signed_out),
         "layout": state.layout if state.layout in LAYOUTS else "upnext",
         "glass": bool(state.glass),
+        "task_order": {lid: list(ids) for lid, ids in order.items()},
     }
     temporary = file + ".tmp"
     with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
@@ -101,6 +106,22 @@ def _ids(value):
         if isinstance(item, str) and item and item not in found:
             found.append(item)
     return tuple(found)
+
+
+def _task_order(value):
+    """Map of list_id -> tuple of opaque task IDs. Never stores titles."""
+    if not isinstance(value, dict):
+        return {}
+    cleaned = {}
+    for list_id, ids in value.items():
+        if not isinstance(list_id, str) or not list_id:
+            continue
+        if isinstance(ids, tuple):
+            ids = list(ids)
+        kept = _ids(ids)
+        if kept:
+            cleaned[list_id] = kept
+    return cleaned
 
 
 def _text(value):

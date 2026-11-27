@@ -112,6 +112,7 @@ def warm(scale):
     corners(size(6), add, theme.CARD)
     circle(size(17), task, task, outline=theme.MUTED, width=1.5 * scale)
     circle(size(17), theme.BLUE, task)
+    circle(size(6), theme.BLUE, theme.CARD)
     corners(size(16), theme.TEXT, theme.CARD)
 
 

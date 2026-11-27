@@ -27,6 +27,8 @@ class Card(tk.Toplevel):
         self._tip_title = None
         self._tip_sub = None
         self._tip_timer = None
+        self._restack_timer = None
+        self._item_dragging = False
         self.withdraw()
         self.title(title)
         _apply_icon(self)
@@ -56,6 +58,7 @@ class Card(tk.Toplevel):
         self._over = False
         self._pressing = False
         self._moved = False
+        self._item_dragging = False
         self._action = None
         self._payload = None
         self._origin = (0, 0)
@@ -228,10 +231,20 @@ class Card(tk.Toplevel):
 
     def withdraw(self):
         self.hide_tooltip()
+        if getattr(self, "_item_dragging", False):
+            self._item_dragging = False
+            self._pressing = False
+            self.on_item_drag_cancel()
         super().withdraw()
 
     def destroy(self):
         self.hide_tooltip()
+        if getattr(self, "_restack_timer", None) is not None:
+            try:
+                self.after_cancel(self._restack_timer)
+            except tk.TclError:
+                pass
+            self._restack_timer = None
         if getattr(self, "_menu", None) is not None:
             _destroy_widget(self._menu)
             self._menu = None
@@ -581,41 +594,84 @@ class Card(tk.Toplevel):
     def before_press(self, action, payload):
         return False
 
+    def can_drag_item(self, action, payload):
+        return False
+
+    def on_item_drag(self, event, action, payload):
+        pass
+
+    def on_item_drop(self, event, action, payload):
+        pass
+
+    def on_item_drag_cancel(self):
+        pass
+
+    def _schedule_restack(self):
+        if self._restack_timer is not None:
+            try:
+                self.after_cancel(self._restack_timer)
+            except tk.TclError:
+                pass
+        self._restack_timer = self.after(1, self._run_restack)
+
+    def _run_restack(self):
+        self._restack_timer = None
+        winapi.restack_desktop()
+
     def _press(self, event):
         self.hide_tooltip()
         action, payload = self.hit_test(event.x, event.y)
         if self.before_press(action, payload):
             self._pressing = False
+            self._item_dragging = False
             return
         self._pressing = True
         self._moved = False
+        self._item_dragging = False
         self._action, self._payload = action, payload
         self._origin = (event.x_root, event.y_root)
         self._anchor = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
         if not self.pinned:
-            self.after(1, winapi.restack_desktop)
+            self._schedule_restack()
 
     def _drag_to(self, event):
-        if abs(event.x_root - self._origin[0]) >= 4 or abs(event.y_root - self._origin[1]) >= 4:
+        threshold = self.s(6)
+        if abs(event.x_root - self._origin[0]) >= threshold or abs(event.y_root - self._origin[1]) >= threshold:
             self._moved = True
-        if self._moved and self._action in ("drag", "title"):
+        if not self._moved:
+            return
+        if self._action in ("drag", "title"):
             nx = event.x_root - self._anchor[0]
             ny = event.y_root - self._anchor[1]
             ox, oy = self.winfo_x(), self.winfo_y()
             self.geometry(f"+{nx}+{ny}")
             if self.on_moved is not None and (nx != ox or ny != oy):
                 self.on_moved(nx - ox, ny - oy, False)
+            return
+        if self._item_dragging or self.can_drag_item(self._action, self._payload):
+            self._item_dragging = True
+            self.on_item_drag(event, self._action, self._payload)
 
-    def _release(self, _event):
+    def _release(self, event):
         action, payload, moved = self._action, self._payload, self._moved
+        dragging_item = self._item_dragging
         self._pressing = False
+        self._item_dragging = False
+        if dragging_item:
+            self.on_item_drop(event, action, payload)
+            return
         if moved and action in ("drag", "title"):
             if self.on_moved is not None:
                 self.on_moved(0, 0, True)
-            self.after(1, winapi.restack_desktop)
+            self._schedule_restack()
             return
-        if moved or action is None:
+        if action is None:
             return
+        if moved:
+            # Small hand drift shouldn't cancel a click if release stays on the same target.
+            end_action, end_payload = self.hit_test(event.x, event.y)
+            if end_action != action or end_payload is not payload:
+                return
         if action == "pin":
             self.toggle_pin()
             return
@@ -632,6 +688,11 @@ class Card(tk.Toplevel):
         self.after(10, lambda: _post_menu(self._menu, x, y))
 
     def _popup(self, event):
+        if self._item_dragging:
+            self._item_dragging = False
+            self._pressing = False
+            self.on_item_drag_cancel()
+            return
         action, payload = self.hit_test(event.x, event.y)
         if self.open_context(action, payload, event):
             return

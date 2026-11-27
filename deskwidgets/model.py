@@ -611,6 +611,21 @@ def order_tasks(tasks):
     return [task for _index, task in indexed]
 
 
+def apply_task_order(tasks, saved_ids):
+    """Apply a user-saved task-ID order while placing newly arrived tasks at the top.
+
+    Unknown/stale IDs in `saved_ids` are ignored. Empty `saved_ids` keeps `tasks` as-is.
+    """
+    items = list(tasks)
+    if not saved_ids or len(items) < 2:
+        return items
+    rank = {task_id: idx for idx, task_id in enumerate(saved_ids)}
+    fresh = [task for task in items if task.id not in rank]
+    ordered = [task for task in items if task.id in rank]
+    ordered.sort(key=lambda task: rank[task.id])
+    return fresh + ordered
+
+
 def due_label(due, today):
     """(text, urgent). Urgent is today or overdue, drawn in red."""
     if due is None:

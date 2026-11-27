@@ -6,7 +6,7 @@ import tkinter.font as tkfont
 
 from deskwidgets import links, sprites, theme
 from deskwidgets.cards.base import Card, _destroy_widget, _post_menu
-from deskwidgets.model import Task, order_lists, task_due_label
+from deskwidgets.model import Task, order_lists, order_tasks, task_due_label
 
 
 class TodoCard(Card):
@@ -29,6 +29,7 @@ class TodoCard(Card):
         glass=False,
         fonts=None,
         on_important=None,
+        on_reorder=None,
     ):
         super().__init__(
             root,
@@ -51,6 +52,7 @@ class TodoCard(Card):
         self._on_remove = on_remove
         self._on_hide = on_hide
         self._on_important = on_important
+        self._on_reorder = on_reorder
         self._lists = []
         self._list_id = None
         self._tasks = []
@@ -61,10 +63,17 @@ class TodoCard(Card):
         self._editing = None
         self._fading = {}
         self._timers = {}
+        self._pending_done = set()
         self._doomed = None
         self._doom_timer = None
+        self._dragging = None
+        self._drag_scroll_timer = None
+        self._drag_last_y = None
+        self._has_custom_order = False
+        self._order_dirty = False
         self._seq = 0
         self._entry_guard = False
+        self._arm_timer = None
         self._row_slots = theme.TODO_MIN_ROWS
         self._chevron_id = None
         self._open_id = None
@@ -91,6 +100,8 @@ class TodoCard(Card):
         self.entry.bind("<Return>", self._commit_entry)
         self.entry.bind("<Escape>", self._cancel_entry)
         self.entry.bind("<FocusOut>", self._focus_out)
+        self.bind("<Escape>", self._escape_drag)
+        self.canvas.bind("<Escape>", self._escape_drag)
         self.bind("<MouseWheel>", self._wheel)
         self.canvas.bind("<MouseWheel>", self._wheel)
         self.entry.bind("<MouseWheel>", self._wheel)
@@ -136,9 +147,14 @@ class TodoCard(Card):
         return (
             self._editing is not None
             or bool(self._fading)
+            or bool(self._pending_done)
             or self._doomed is not None
+            or self._dragging is not None
             or any(str(item.id).startswith("local-") for item in self._tasks)
         )
+
+    def set_has_custom_order(self, active):
+        self._has_custom_order = bool(active)
 
     def show_tasks(self, lists, tasks, list_id):
         next_lists = list(lists)
@@ -163,6 +179,7 @@ class TodoCard(Card):
         self._offline_at = None
         if unchanged:
             return
+        self._cancel_drag()
         self._lists = next_lists
         self._list_id = list_id
         self._tasks = next_tasks
@@ -192,16 +209,21 @@ class TodoCard(Card):
 
     def swapped(self, temp_id, task):
         """Replace a local task with the saved one. Returns 'done' or 'drop' if that was already asked."""
-        was_done = temp_id in self._fading
-        if was_done:
+        was_fading = temp_id in self._fading
+        was_finished = temp_id in self._pending_done
+        if was_fading:
             self._move_fade(temp_id, task.id)
+        if was_finished:
+            self._pending_done.discard(temp_id)
         self._tasks = [task if item.id == temp_id else item for item in self._tasks]
         if self._doomed is not None and self._doomed[0].id == temp_id:
             self._doomed = (task, self._doomed[1])
             self.redraw()
             return "drop"
+        if self._order_dirty and not (was_fading or was_finished):
+            self._emit_order()
         self.redraw()
-        return "done" if was_done else None
+        return "done" if (was_fading or was_finished) else None
 
     def reject_rename(self, task_id, title):
         self._rename_local(task_id, title)
@@ -217,6 +239,7 @@ class TodoCard(Card):
 
     def drop(self, task_id):
         self._cancel_fade(task_id)
+        self._pending_done.discard(task_id)
         self._tasks = [item for item in self._tasks if item.id != task_id]
         if self._doomed is not None and self._doomed[0].id == task_id:
             self._clear_doom()
@@ -299,10 +322,15 @@ class TodoCard(Card):
             self._open_lists()
         elif action == "add":
             self._begin_add()
-        elif action == "check":
+        elif action in ("check", "undo_complete"):
             self._toggle(payload)
+        elif action == "star":
+            self._toggle_important(payload)
         elif action == "row":
-            self._begin_rename(payload)
+            if payload is not None and payload.id in self._fading:
+                self._toggle(payload)
+            else:
+                self._begin_rename(payload)
         elif action == "close":
             self._delete(payload)
         elif action == "undo":
@@ -315,13 +343,66 @@ class TodoCard(Card):
             self._scroll_by(2)
 
     def before_press(self, action, _payload):
-        if self._editing and action not in ("entry", "scroll_up", "scroll_down"):
-            self._cancel_entry()
-            return True
-        return False
+        if not self._editing:
+            return False
+        if action in ("entry", "scroll_up", "scroll_down"):
+            return False
+        kind = self._editing[0]
+        self._cancel_entry()
+        if action in ("check", "star", "close", "undo", "undo_complete", "lists", "openapp", "pin", "menu"):
+            return False
+        if kind == "add" and action == "row":
+            return False
+        return True
+
+    def can_drag_item(self, action, payload):
+        return (
+            action == "row"
+            and payload is not None
+            and not self._editing
+            and len(self._tasks) > 1
+            and payload.id not in self._fading
+        )
+
+    def on_item_drag(self, event, _action, payload):
+        if payload is None or payload not in self._tasks:
+            return
+        if self._dragging is None:
+            self.hide_tooltip()
+            self._hot = None
+            self._hot_payload = None
+            self._hot_key = (None, None)
+            self._set_cursor("sb_v_double_arrow")
+        self._drag_last_y = event.y
+        target = self._drop_slot_for_y(event.y)
+        self._update_drag_autoscroll(event.y)
+        if self._dragging != (payload, target):
+            self._dragging = (payload, target)
+            self.redraw()
+
+    def on_item_drop(self, event, _action, _payload):
+        self._cancel_drag_scroll()
+        drag = self._dragging
+        self._dragging = None
+        self._drag_last_y = None
+        self._set_cursor("")
+        if drag is not None:
+            task, target = drag
+            self._move_task(task, target)
+        action, payload = self.hit_test(event.x, event.y)
+        self._hot = action
+        self._hot_payload = payload
+        self._hot_key = self.hover_key(action, payload)
+        self._set_cursor("hand2" if theme.hand_cursor(action) else "")
+        self.redraw()
+
+    def on_item_drag_cancel(self):
+        self._cancel_drag(redraw=True)
 
     def hover_detail(self, action):
-        return action in ("row", "check", "close", "add", "scroll_up", "scroll_down")
+        return action in (
+            "row", "check", "star", "close", "undo_complete", "add", "scroll_up", "scroll_down"
+        )
 
     def hover_key(self, action, payload):
         if self.hover_detail(action):
@@ -329,12 +410,12 @@ class TodoCard(Card):
         return (action, None)
 
     def tooltip_for(self, action, payload):
-        if action in ("row", "check") and not self._editing and payload is not None:
+        if action in ("row", "check") and not self._editing and self._dragging is None and payload is not None:
             return self._truncated.get(id(payload))
         return None
 
     def open_context(self, action, payload, event):
-        if action not in ("row", "check", "close") or payload is None:
+        if action not in ("row", "check", "star", "close") or payload is None:
             return False
         if payload.id in self._fading or str(payload.id).startswith("local-"):
             return False
@@ -345,6 +426,19 @@ class TodoCard(Card):
         if self._on_important is not None:
             label = "Unmark important" if payload.important else "Mark important"
             menu.add_command(label=label, command=lambda t=payload: self._toggle_important(t))
+        if len(self._tasks) > 1:
+            try:
+                idx = self._tasks.index(payload)
+            except ValueError:
+                idx = -1
+            if idx >= 0:
+                menu.add_separator()
+                if idx > 0:
+                    menu.add_command(label="Move up", command=lambda t=payload: self._move_task_by(t, -1))
+                if idx < len(self._tasks) - 1:
+                    menu.add_command(label="Move down", command=lambda t=payload: self._move_task_by(t, 1))
+                if self._has_custom_order:
+                    menu.add_command(label="Reset order", command=self._reset_order)
         menu.add_separator()
         menu.add_command(label="Delete", command=lambda t=payload: self._delete(t))
         self._task_menu = menu
@@ -369,7 +463,10 @@ class TodoCard(Card):
         )
         title_x = pad + icon_box + self.s(8)
         name = self._list_name()
-        open_count = sum(1 for task in self._tasks if task.id not in self._fading)
+        now = _now()
+        open_tasks = [task for task in self._tasks if task.id not in self._fading]
+        open_count = len(open_tasks)
+        has_urgent = any(task_due_label(task, now)[1] for task in open_tasks)
         count = str(open_count)
         badge_h = self.s(20)
         badge_w = max(badge_h + self.s(4), self.fonts.time.measure(count) + self.s(14))
@@ -401,7 +498,8 @@ class TodoCard(Card):
         )
         self.add_hit(pad, pad, title_x + name_w + self.s(6) + chevron + self.s(4), pad + self.s(22), "lists")
         if open_count > 0:
-            badge_fill, badge_ink = theme.tag_colours(theme.BLUE, theme.CARD)
+            badge_colour = theme.RED if has_urgent else theme.BLUE
+            badge_fill, badge_ink = theme.tag_colours(badge_colour, theme.CARD)
         else:
             badge_fill, badge_ink = theme.HOVER, theme.SECONDARY
         self.draw_rounded_rect(
@@ -457,6 +555,8 @@ class TodoCard(Card):
         visible = self._tasks[start:start + cap]
         for index, task in enumerate(visible):
             self._draw_row(task, top + index * self.s(theme.TODO_ROW), now)
+        if self._dragging is not None:
+            self._draw_drop_indicator(top, start, len(visible))
         total = len(self._tasks)
         if total > cap:
             self._draw_scrollbar(top, cap, total, start)
@@ -516,15 +616,25 @@ class TodoCard(Card):
         )
         self.add_hit(cx - w / 2 - self.s(10), top - self.s(2), cx + w / 2 + self.s(10), top + height, action)
 
-    def _row_style(self, task, hot, fading, now):
+    def _row_style(self, task, hot, fading, now, dragged=False):
         """(base, title_ink, detail_ink, accent, schedule_text) for one task pill."""
         schedule_text, urgent = task_due_label(task, now)
         if schedule_text and not fading:
             accent = theme.RED if urgent else theme.BLUE
-            base, title_ink, detail_ink = theme.pill_colours(accent, hot)
+            base, title_ink, detail_ink = theme.pill_colours(accent, hot and not dragged)
+            if dragged:
+                base = theme.mix(theme.CARD, base, 0.45)
+                title_ink = theme.MUTED
+                detail_ink = theme.MUTED
             return base, title_ink, detail_ink, accent, schedule_text
-        base, _add = theme.task_colours(hot and not fading)
-        accent = theme.RED if task.important else None
+        base, _add = theme.task_colours(hot and not fading and not dragged)
+        accent = theme.RED if (task.important and not fading) else None
+        if accent is not None and not dragged:
+            tint = 0.08 if theme.current() == "dark" else 0.05
+            base = theme.mix(theme.RED, base, tint)
+        if dragged:
+            base = theme.mix(theme.CARD, base, 0.45)
+            return base, theme.MUTED, theme.MUTED, accent, schedule_text
         return base, theme.TEXT, theme.SECONDARY, accent, schedule_text
 
     def _draw_row(self, task, top, now):
@@ -533,22 +643,33 @@ class TodoCard(Card):
         width = self.s(288)
         height = self.s(theme.TODO_PILL)
         mid = top + height / 2
-        hot = self._hot in ("row", "check", "close") and self._hot_payload is task
+        is_dragged = self._dragging is not None and self._dragging[0] is task
+        hot = (
+            self._dragging is None
+            and self._hot in ("row", "check", "star", "close", "undo_complete")
+            and self._hot_payload is task
+        )
         fading = task.id in self._fading
-        base, title_ink, detail_ink, accent, schedule_text = self._row_style(task, hot, fading, now)
+        dark = theme.current() == "dark"
+        base, title_ink, detail_ink, accent, schedule_text = self._row_style(
+            task, hot, fading, now, dragged=is_dragged
+        )
         self.draw_rounded_rect(left, top, width, height, self.s(6), base, theme.CARD)
         if accent is not None:
-            bar_x = left + self.s(5)
+            bar_x = left + self.s(4)
+            bar_fill = theme.mix(theme.CARD, accent, 0.50) if is_dragged else accent
             self.canvas.create_rectangle(
                 bar_x, top + self.s(7), bar_x + self.s(3), top + height - self.s(7),
-                fill=accent, outline="", width=0,
+                fill=bar_fill, outline="", width=0,
             )
-        text_x = left + self.s(40)
+        if hot and not fading and not is_dragged and len(self._tasks) > 1:
+            self._draw_grip(left + self.s(9), mid, base)
+        text_x = left + self.s(41)
         right = left + width - self.s(10)
-        # Cover the whole pill with "row" first so moving from title to check/close never hits a gap.
+        # Cover the whole pill with "row" first so moving from title to check/star/close never hits a gap.
         self.add_hit(left, top, left + width, top + height, "row", task)
         box = self.s(17)
-        cx = left + self.s(14) + box / 2
+        cx = left + self.s(16) + box / 2
         if fading:
             image = self.sprite(sprites.circle(box, theme.BLUE, base))
             self.canvas.create_image(cx, mid, image=image)
@@ -556,7 +677,7 @@ class TodoCard(Card):
                 cx, mid, text=theme.CHECK, font=self.fonts.icon9, fill=theme.WHITE
             )
         else:
-            hot_check = self._hot == "check" and self._hot_payload is task
+            hot_check = not is_dragged and self._hot == "check" and self._hot_payload is task
             if hot_check:
                 fill_in = theme.mix(theme.BLUE, base, 0.16)
                 image = self.sprite(
@@ -567,7 +688,9 @@ class TodoCard(Card):
                     cx, mid, text=theme.CHECK, font=self.fonts.icon9, fill=theme.BLUE
                 )
             else:
-                if schedule_text:
+                if is_dragged:
+                    outline = theme.FAINT
+                elif schedule_text:
                     outline = title_ink if hot else detail_ink
                 else:
                     outline = theme.SECONDARY if hot else theme.MUTED
@@ -576,19 +699,78 @@ class TodoCard(Card):
                 )
                 self.canvas.create_image(cx, mid, image=image)
         self.add_hit(left, top, text_x, top + height, "check", task)
-        if hot and not fading:
-            btn = self.s(28)
-            btn_x = left + width - self.s(8) - btn
-            btn_y = top + (height - btn) / 2
-            btn_fill = theme.RED if self._hot == "close" else theme.mix(theme.RED, base, 0.80)
-            self.draw_rounded_rect(btn_x, btn_y, btn, btn, self.s(7), btn_fill, base)
+        if fading:
+            undo_text = "Undo"
+            undo_w = self.fonts.strong.measure(undo_text)
+            undo_ink = theme.UNDO if dark else theme.BLUE
+            if self._hot == "undo_complete" and self._hot_payload is task:
+                undo_ink = theme.TEXT if dark else theme.mix(theme.BLUE, "#000000", 0.25)
             self.canvas.create_text(
-                btn_x + btn / 2, mid, text=theme.CLOSE, font=self.fonts.icon12, fill=theme.WHITE
+                right - self.s(2), mid, text=undo_text, anchor="e",
+                font=self.fonts.strong, fill=undo_ink,
             )
-            self.add_hit(btn_x - self.s(4), top, left + width, top + height, "close", task)
-            text_right = btn_x - self.s(8)
+            self.add_hit(right - undo_w - self.s(10), top, left + width, top + height, "undo_complete", task)
+            text_right = right - undo_w - self.s(12)
+            # Subtle shrinking 2 px countdown bar at the bottom edge of the fading pill.
+            remaining = max(0.0, (5 - self._fading[task.id]) / 5.0)
+            bar_left = left + self.s(6)
+            bar_span = int(round((width - self.s(12)) * remaining))
+            if bar_span > 0:
+                bar_h = max(1, self.s(2))
+                self.canvas.create_rectangle(
+                    bar_left, top + height - bar_h, bar_left + bar_span, top + height,
+                    fill=theme.BLUE, outline="", width=0,
+                )
+        elif hot:
+            btn = self.s(24)
+            circle_diam = self.s(22)
+            close_cx = left + width - self.s(8) - btn / 2
+            hot_close = self._hot == "close" and self._hot_payload is task
+            if hot_close:
+                close_bg = theme.mix(theme.RED, base, 0.22 if dark else 0.14)
+                self.canvas.create_image(
+                    close_cx, mid, image=self.sprite(sprites.circle(circle_diam, close_bg, base))
+                )
+                close_ink = theme.RED
+            else:
+                close_ink = detail_ink if schedule_text else theme.MUTED
+            self.canvas.create_text(
+                close_cx, mid, text=theme.CLOSE, font=self.fonts.icon10, fill=close_ink
+            )
+            close_left = close_cx - btn / 2 - self.s(1)
+            self.add_hit(close_left, top, left + width, top + height, "close", task)
+            can_star = self._on_important is not None and not str(task.id).startswith("local-")
+            if can_star:
+                star_cx = close_cx - btn - self.s(2)
+                hot_star = self._hot == "star" and self._hot_payload is task
+                if hot_star:
+                    tint_src = theme.RED if task.important else theme.TEXT
+                    star_bg = theme.mix(tint_src, base, 0.18 if dark else 0.10)
+                    self.canvas.create_image(
+                        star_cx, mid, image=self.sprite(sprites.circle(circle_diam, star_bg, base))
+                    )
+                star_glyph = theme.STAR_FILL if task.important else theme.STAR
+                if task.important or hot_star:
+                    star_ink = theme.RED if task.important else theme.TEXT
+                else:
+                    star_ink = detail_ink if schedule_text else theme.MUTED
+                self.canvas.create_text(
+                    star_cx, mid, text=star_glyph, font=self.fonts.icon12, fill=star_ink
+                )
+                star_left = star_cx - btn / 2 - self.s(2)
+                self.add_hit(star_left, top, close_left, top + height, "star", task)
+                text_right = star_left - self.s(4)
+            else:
+                text_right = close_left - self.s(6)
         else:
-            text_right = right - self.s(4)
+            if task.important and not is_dragged:
+                star_ink = theme.mix(theme.RED, base, 0.82)
+                self.canvas.create_text(
+                    right - self.s(6), mid, text=theme.STAR_FILL, font=self.fonts.icon10, fill=star_ink
+                )
+                text_right = right - self.s(20)
+            else:
+                text_right = right - self.s(4)
         avail = max(self.s(24), text_right - text_x)
         if fading:
             amount = min(1.0, self._fading[task.id] / 4)
@@ -611,7 +793,7 @@ class TodoCard(Card):
             glyph = theme.CLOCK if task.remind_at is not None else theme.CALENDAR
             detail_h = self.fonts.time.metrics("linespace")
             icon_w = self.s(11)
-            sub_colour = theme.MUTED if fading else detail_ink
+            sub_colour = theme.MUTED if (fading or is_dragged) else detail_ink
             self.canvas.create_text(
                 text_x + icon_w / 2,
                 top + detail_top + detail_h / 2,
@@ -627,6 +809,51 @@ class TodoCard(Card):
         else:
             self.canvas.create_text(text_x, mid, text=title, anchor="w", font=font, fill=colour)
 
+    def _draw_grip(self, x, mid, base):
+        """Quiet 2x3 dot grip drawn only on hover to signal drag-to-reorder."""
+        dot = max(1, int(round(1.5 * self.scale)))
+        col_gap = self.s(3)
+        row_gap = self.s(4)
+        ink = theme.mix(theme.MUTED, base, 0.55)
+        for col in (0, 1):
+            dx = x + col * col_gap
+            for row in (-1, 0, 1):
+                dy = int(round(mid + row * row_gap - dot / 2))
+                self.canvas.create_rectangle(dx, dy, dx + dot, dy + dot, fill=ink, outline="", width=0)
+
+    def _draw_drop_indicator(self, top, start, visible_count):
+        """Crisp blue insertion line with a 6 px circle cap between pills while dragging."""
+        task, target = self._dragging
+        try:
+            src = self._tasks.index(task)
+        except ValueError:
+            return
+        if target in (src, src + 1):
+            return
+        slot = target - start
+        if slot < 0 or slot > visible_count:
+            return
+        left = self.s(16)
+        width = self.s(288)
+        step = self.s(theme.TODO_ROW)
+        gap = self.s(theme.TODO_ROW - theme.TODO_PILL)
+        if slot == 0:
+            y = top - max(2, gap // 2)
+        elif slot == visible_count:
+            y = top + (visible_count - 1) * step + self.s(theme.TODO_PILL) + max(2, gap // 2)
+        else:
+            y = top + slot * step - gap / 2
+        line_h = max(2, self.s(2))
+        y1 = int(round(y - line_h / 2))
+        dot_d = self.s(6)
+        cap_x = left + self.s(6)
+        self.canvas.create_rectangle(
+            cap_x, y1, left + width - self.s(6), y1 + line_h,
+            fill=theme.BLUE, outline="", width=0,
+        )
+        dot = self.sprite(sprites.circle(dot_d, theme.BLUE, theme.CARD))
+        self.canvas.create_image(cap_x, y, image=dot)
+
     def _draw_add(self):
         top = self._add_top()
         left = self.s(16)
@@ -641,24 +868,24 @@ class TodoCard(Card):
         else:
             bg = add_bg
         self.draw_rounded_rect(left, top, self.s(288), height, self.s(6), bg, theme.CARD)
-        text_x = left + self.s(40)
+        text_x = left + self.s(41)
         if adding:
-            bar_x = left + self.s(5)
+            bar_x = left + self.s(4)
             self.canvas.create_rectangle(
                 bar_x, top + self.s(7), bar_x + self.s(3), top + height - self.s(7),
                 fill=theme.BLUE, outline="", width=0,
             )
             self.canvas.create_text(
-                left + self.s(14) + self.s(17) / 2,
+                left + self.s(16) + self.s(17) / 2,
                 top + height / 2,
                 text=theme.ADD,
                 font=self.fonts.icon13,
                 fill=theme.BLUE,
             )
-            self._place_entry(top, bg, theme.TEXT, text_x, self.s(288) - self.s(40) - self.s(12))
+            self._place_entry(top, bg, theme.TEXT, text_x, self.s(288) - self.s(41) - self.s(12))
         else:
             self.canvas.create_text(
-                left + self.s(14) + self.s(17) / 2,
+                left + self.s(16) + self.s(17) / 2,
                 top + height / 2,
                 text=theme.ADD,
                 font=self.fonts.icon13,
@@ -679,12 +906,12 @@ class TodoCard(Card):
                 row = self._row_top(task)
                 if row is not None:
                     base, title_ink, _detail, _accent, _sched = self._row_style(task, False, False, _now())
-                    bar_x = left + self.s(5)
+                    bar_x = left + self.s(4)
                     self.canvas.create_rectangle(
                         bar_x, row + self.s(7), bar_x + self.s(3), row + height - self.s(7),
                         fill=theme.BLUE, outline="", width=0,
                     )
-                    self._place_entry(row, base, title_ink, text_x, self.s(288) - self.s(40) - self.s(12))
+                    self._place_entry(row, base, title_ink, text_x, self.s(288) - self.s(41) - self.s(12))
 
     def _draw_pill(self):
         """The undo toast, laid over the add row."""
@@ -715,16 +942,18 @@ class TodoCard(Card):
         self.add_hit(x + width - undo_w - self.s(8), y, x + width, y + height, "undo")
 
     def _begin_add(self):
+        self._cancel_arm()
         self._editing = ("add", None)
         self._entry_guard = True
         self.redraw()
         self.entry.delete(0, "end")
         self.entry.focus_force()
-        self.after(200, self._arm_entry)
+        self._arm_timer = self.after(200, self._arm_entry)
 
     def _begin_rename(self, task):
         if task.id in self._fading:
             return
+        self._cancel_arm()
         self._editing = ("rename", task.id)
         self._entry_guard = True
         self.redraw()
@@ -732,7 +961,7 @@ class TodoCard(Card):
         self.entry.insert(0, task.title)
         self.entry.selection_range(0, "end")
         self.entry.focus_force()
-        self.after(200, self._arm_entry)
+        self._arm_timer = self.after(200, self._arm_entry)
 
     def _place_entry(self, row_top, background, foreground, x, width):
         line = self.fonts.task.metrics("linespace")
@@ -740,7 +969,16 @@ class TodoCard(Card):
         self.entry.configure(bg=background, fg=foreground)
         self.entry.place(x=x, y=y, width=width, height=line)
 
+    def _cancel_arm(self):
+        if self._arm_timer is not None:
+            try:
+                self.after_cancel(self._arm_timer)
+            except tk.TclError:
+                pass
+            self._arm_timer = None
+
     def _arm_entry(self):
+        self._arm_timer = None
         self._entry_guard = False
 
     def _commit_entry(self, _event):
@@ -765,6 +1003,8 @@ class TodoCard(Card):
         return "break"
 
     def _cancel_entry(self, _event=None):
+        self._cancel_arm()
+        self._entry_guard = False
         if not self._editing:
             return "break"
         self._editing = None
@@ -779,16 +1019,17 @@ class TodoCard(Card):
         self._cancel_entry()
 
     def _toggle(self, task):
-        if str(task.id).startswith("local-"):
-            return
+        is_local = str(task.id).startswith("local-")
         if task.id in self._fading:
             self._cancel_fade(task.id)
-            self._on_complete(task.id, False)
+            if not is_local:
+                self._on_complete(task.id, False)
             self.redraw()
             return
         self._fading[task.id] = 0
         self._timers[task.id] = self.after(400, lambda i=task.id: self._step_fade(i, 1))
-        self._on_complete(task.id, True)
+        if not is_local:
+            self._on_complete(task.id, True)
         self.redraw()
 
     def _step_fade(self, task_id, step):
@@ -797,6 +1038,8 @@ class TodoCard(Card):
         if step >= 5:
             self._fading.pop(task_id, None)
             self._timers.pop(task_id, None)
+            if str(task_id).startswith("local-"):
+                self._pending_done.add(task_id)
             self._tasks = [item for item in self._tasks if item.id != task_id]
             self.redraw()
             return
@@ -985,11 +1228,124 @@ class TodoCard(Card):
             self._doom_timer = None
         self._doomed = None
 
+    def _drop_slot_for_y(self, y):
+        top = self.s(theme.TODO_HEADER)
+        step = self.s(theme.TODO_ROW)
+        cap = self._capacity()
+        visible_count = min(cap, max(0, len(self._tasks) - self._scroll))
+        rel = (y - top) / step
+        local_slot = max(0, min(visible_count, int(round(rel))))
+        return self._scroll + local_slot
+
+    def _update_drag_autoscroll(self, y):
+        if self._max_scroll() <= 0:
+            self._cancel_drag_scroll()
+            return
+        top = self.s(theme.TODO_HEADER)
+        step = self.s(theme.TODO_ROW)
+        visible_count = min(self._capacity(), max(0, len(self._tasks) - self._scroll))
+        edge = self.s(12)
+        direction = 0
+        if y < top + edge and self._scroll > 0:
+            direction = -1
+        elif y > top + visible_count * step - edge and self._scroll < self._max_scroll():
+            direction = 1
+        if direction == 0:
+            self._cancel_drag_scroll()
+            return
+        if self._drag_scroll_timer is None:
+            self._drag_scroll_timer = self.after(260, lambda d=direction: self._step_drag_scroll(d))
+
+    def _step_drag_scroll(self, direction):
+        self._drag_scroll_timer = None
+        if self._dragging is None:
+            return
+        target_scroll = min(self._max_scroll(), max(0, self._scroll + direction))
+        if target_scroll == self._scroll:
+            return
+        self._scroll = target_scroll
+        task, _old_slot = self._dragging
+        y = self._drag_last_y if self._drag_last_y is not None else self.s(theme.TODO_HEADER)
+        self._dragging = (task, self._drop_slot_for_y(y))
+        self.redraw()
+        self._update_drag_autoscroll(y)
+
+    def _cancel_drag_scroll(self):
+        if self._drag_scroll_timer is not None:
+            try:
+                self.after_cancel(self._drag_scroll_timer)
+            except tk.TclError:
+                pass
+            self._drag_scroll_timer = None
+
+    def _cancel_drag(self, redraw=False):
+        self._cancel_drag_scroll()
+        was = self._dragging is not None
+        self._dragging = None
+        self._drag_last_y = None
+        if was:
+            self._set_cursor("")
+            if redraw and self.mode == "data":
+                self.redraw()
+
+    def _escape_drag(self, _event=None):
+        if self._dragging is not None:
+            self._item_dragging = False
+            self._pressing = False
+            self._cancel_drag(redraw=True)
+            return "break"
+        return None
+
+    def _move_task(self, task, target_slot):
+        try:
+            src = self._tasks.index(task)
+        except ValueError:
+            return False
+        dst = target_slot - 1 if target_slot > src else target_slot
+        dst = max(0, min(len(self._tasks) - 1, dst))
+        if dst == src:
+            return False
+        moved = self._tasks.pop(src)
+        self._tasks.insert(dst, moved)
+        self._emit_order()
+        return True
+
+    def _move_task_by(self, task, delta):
+        try:
+            src = self._tasks.index(task)
+        except ValueError:
+            return
+        dst = max(0, min(len(self._tasks) - 1, src + delta))
+        if dst == src:
+            return
+        moved = self._tasks.pop(src)
+        self._tasks.insert(dst, moved)
+        self._emit_order()
+        self.redraw()
+
+    def _reset_order(self):
+        self._has_custom_order = False
+        self._order_dirty = False
+        self._tasks = order_tasks(self._tasks)
+        self._scroll = 0
+        if self._on_reorder is not None and self._list_id:
+            self._on_reorder(self._list_id, None)
+        self.redraw()
+
+    def _emit_order(self):
+        ids = [item.id for item in self._tasks if not str(item.id).startswith("local-")]
+        self._has_custom_order = bool(ids)
+        self._order_dirty = any(str(item.id).startswith("local-") for item in self._tasks)
+        if self._on_reorder is not None and self._list_id and ids:
+            self._on_reorder(self._list_id, tuple(ids))
+
     def _stop_motions(self):
         self.hide_tooltip()
+        self._cancel_drag()
         self._cancel_entry()
         for task_id in list(self._timers):
             self._cancel_fade(task_id)
+        self._pending_done.clear()
         self._clear_doom()
         self._tasks = []
 

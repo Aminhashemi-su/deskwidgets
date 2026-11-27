@@ -71,10 +71,28 @@ class StateTests(unittest.TestCase):
                     "signed_out",
                     "layout",
                     "glass",
+                    "task_order",
                 },
             )
             self.assertIs(raw["glass"], True)
             self.assertEqual(raw["layout"], "upnext")
+            self.assertEqual(raw["task_order"], {})
+
+    def test_task_order_round_trips_and_sanitizes_bad_entries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            save(
+                path,
+                State(task_order={"L1": ("t2", "t1", "t2"), "": ("x",), "L2": ()}),
+            )
+            loaded = load(path)
+            self.assertEqual(loaded.task_order, {"L1": ("t2", "t1")})
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"task_order": {"L1": ["a", 3, "", "a", "b"], "bad": "nope"}}, handle)
+            self.assertEqual(load(path).task_order, {"L1": ("a", "b")})
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"task_order": ["not-a-dict"]}, handle)
+            self.assertEqual(load(path).task_order, {})
 
     def test_glass_round_trips_and_a_missing_or_bad_key_means_on(self):
         with tempfile.TemporaryDirectory() as folder:
