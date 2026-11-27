@@ -17,3 +17,5 @@ google_token.bin
 state.json
 log.txt
 log.txt.*
+dist/
+tools/.sdk/

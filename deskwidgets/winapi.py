@@ -276,16 +276,35 @@ def _bind():
             wintypes.DWORD,
         ]
         kernel32.SetThreadInformation.restype = wintypes.BOOL
+    if hasattr(kernel32, "GetCurrentPackageFullName"):
+        kernel32.GetCurrentPackageFullName.argtypes = [
+            ctypes.POINTER(wintypes.UINT),
+            wintypes.LPWSTR,
+        ]
+        kernel32.GetCurrentPackageFullName.restype = wintypes.LONG
 
 
 _bind()
 
 _mutex = None
 _show_event = None
+_STARTUP_TASK_ID = "DeskLiteWidgetsStartup"
+_ERROR_INSUFFICIENT_BUFFER = 122
+
+
+def is_packaged():
+    """True when running inside an MSIX/Store package identity."""
+    if not hasattr(kernel32, "GetCurrentPackageFullName"):
+        return False
+    length = wintypes.UINT(0)
+    rc = int(kernel32.GetCurrentPackageFullName(ctypes.byref(length), None))
+    return rc in (0, _ERROR_INSUFFICIENT_BUFFER)
 
 
 def set_app_user_model_id(app_id=APP_USER_MODEL_ID):
     """Give this process its own identity so Windows doesn't group windows under Python."""
+    if is_packaged():
+        return 0
     return int(shell32.SetCurrentProcessExplicitAppUserModelID(app_id))
 
 
@@ -638,6 +657,8 @@ def app_command():
 
 
 def starts_with_windows():
+    if is_packaged():
+        return _msix_startup_enabled()
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
             value, _kind = winreg.QueryValueEx(key, _RUN_VALUE)
@@ -647,7 +668,10 @@ def starts_with_windows():
 
 
 def set_starts_with_windows(enabled):
-    """The only registry write: HKCU Run, and only while the user wants it."""
+    """Start with Windows: MSIX StartupTask when packaged, HKCU Run when unpackaged."""
+    if is_packaged():
+        _set_msix_startup_enabled(bool(enabled))
+        return
     if enabled:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
             winreg.SetValueEx(key, _RUN_VALUE, 0, winreg.REG_SZ, app_command())
@@ -657,6 +681,182 @@ def set_starts_with_windows(enabled):
             winreg.DeleteValue(key, _RUN_VALUE)
     except OSError:
         return
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = (
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    )
+
+
+def _guid(d1, d2, d3, d4):
+    return _GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*d4))
+
+
+_IID_STARTUP_TASK_STATICS = _guid(
+    0xEE5B60BD, 0xA148, 0x41A7, (0xB2, 0x6E, 0xE8, 0xB8, 0x8A, 0x1E, 0x62, 0xF8)
+)
+_IID_ASYNC_INFO = _guid(
+    0x00000036, 0x0000, 0x0000, (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+)
+
+
+def _com_vcall(ptr, index, restype, *argtypes_and_vals):
+    vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    argtypes = [ctypes.c_void_p] + [t for t, _ in argtypes_and_vals]
+    args = [ptr] + [v for _, v in argtypes_and_vals]
+    fn = ctypes.WINFUNCTYPE(restype, *argtypes)(vtable[index])
+    return fn(*args)
+
+
+def _com_release(ptr):
+    if ptr:
+        _com_vcall(ptr, 2, wintypes.ULONG)
+
+
+def _winrt_wait_op(op_ptr, result_ctype, timeout_sec=3.0):
+    """Poll IAsyncInfo.Status until Completed (1), then call IAsyncOperation.GetResults."""
+    import time
+
+    async_info = ctypes.c_void_p()
+    hr = _com_vcall(
+        op_ptr,
+        0,
+        ctypes.c_long,
+        (ctypes.POINTER(_GUID), ctypes.byref(_IID_ASYNC_INFO)),
+        (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(async_info)),
+    )
+    if hr < 0 or not async_info.value:
+        return None
+    try:
+        deadline = time.monotonic() + timeout_sec
+        status = ctypes.c_int32(0)
+        while True:
+            hr = _com_vcall(
+                async_info.value,
+                7,
+                ctypes.c_long,
+                (ctypes.POINTER(ctypes.c_int32), ctypes.byref(status)),
+            )
+            if hr < 0:
+                return None
+            if status.value == 1:  # AsyncStatus.Completed
+                break
+            if status.value in (2, 3) or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.01)
+    finally:
+        _com_release(async_info.value)
+    out = result_ctype()
+    hr = _com_vcall(
+        op_ptr,
+        8,
+        ctypes.c_long,
+        (ctypes.POINTER(result_ctype), ctypes.byref(out)),
+    )
+    return out.value if hr >= 0 else None
+
+
+def _with_msix_startup_task(action):
+    """Run `action(task_ptr)` against Windows.ApplicationModel.StartupTask."""
+    try:
+        combase = ctypes.WinDLL("combase", use_last_error=True)
+    except OSError:
+        return None
+    combase.RoInitialize.argtypes = [wintypes.INT]
+    combase.RoInitialize.restype = ctypes.c_long
+    combase.RoUninitialize.argtypes = []
+    combase.RoUninitialize.restype = None
+    combase.WindowsCreateString.argtypes = [wintypes.LPCWSTR, wintypes.UINT32, ctypes.POINTER(ctypes.c_void_p)]
+    combase.WindowsCreateString.restype = ctypes.c_long
+    combase.WindowsDeleteString.argtypes = [ctypes.c_void_p]
+    combase.WindowsDeleteString.restype = ctypes.c_long
+    combase.RoGetActivationFactory.argtypes = [ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+    combase.RoGetActivationFactory.restype = ctypes.c_long
+
+    init_hr = combase.RoInitialize(1)  # RO_INIT_MULTITHREADED
+    should_uninit = init_hr in (0, 1)
+    class_hs = ctypes.c_void_p()
+    task_hs = ctypes.c_void_p()
+    statics = ctypes.c_void_p()
+    op = ctypes.c_void_p()
+    task_ptr = None
+    try:
+        cls_name = "Windows.ApplicationModel.StartupTask"
+        if combase.WindowsCreateString(cls_name, len(cls_name), ctypes.byref(class_hs)) < 0:
+            return None
+        if combase.RoGetActivationFactory(
+            class_hs, ctypes.byref(_IID_STARTUP_TASK_STATICS), ctypes.byref(statics)
+        ) < 0 or not statics.value:
+            return None
+        if combase.WindowsCreateString(_STARTUP_TASK_ID, len(_STARTUP_TASK_ID), ctypes.byref(task_hs)) < 0:
+            return None
+        # IStartupTaskStatics::GetAsync (vtable index 7)
+        if _com_vcall(
+            statics.value,
+            7,
+            ctypes.c_long,
+            (ctypes.c_void_p, task_hs),
+            (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(op)),
+        ) < 0 or not op.value:
+            return None
+        task_ptr = _winrt_wait_op(op.value, ctypes.c_void_p)
+        if not task_ptr:
+            return None
+        return action(task_ptr)
+    except Exception:
+        return None
+    finally:
+        _com_release(task_ptr)
+        _com_release(op.value)
+        _com_release(statics.value)
+        if task_hs.value:
+            combase.WindowsDeleteString(task_hs)
+        if class_hs.value:
+            combase.WindowsDeleteString(class_hs)
+        if should_uninit:
+            combase.RoUninitialize()
+
+
+def _msix_startup_enabled():
+    def read_state(task_ptr):
+        state = ctypes.c_int32(0)
+        hr = _com_vcall(
+            task_ptr,
+            8,
+            ctypes.c_long,
+            (ctypes.POINTER(ctypes.c_int32), ctypes.byref(state)),
+        )
+        # StartupTaskState: 2 = Enabled, 4 = EnabledByPolicy
+        return hr >= 0 and state.value in (2, 4)
+
+    return bool(_with_msix_startup_task(read_state))
+
+
+def _set_msix_startup_enabled(enabled):
+    def apply_state(task_ptr):
+        if not enabled:
+            _com_vcall(task_ptr, 7, ctypes.c_long)  # IStartupTask::Disable
+            return True
+        op = ctypes.c_void_p()
+        hr = _com_vcall(
+            task_ptr,
+            6,
+            ctypes.c_long,
+            (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(op)),
+        )  # IStartupTask::RequestEnableAsync
+        if hr < 0 or not op.value:
+            return False
+        try:
+            state = _winrt_wait_op(op.value, ctypes.c_int32)
+            return state in (2, 4)
+        finally:
+            _com_release(op.value)
+
+    _with_msix_startup_task(apply_state)
 
 
 def _cancel_rechecks():

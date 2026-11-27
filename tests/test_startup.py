@@ -57,3 +57,21 @@ class StartupCommandTests(unittest.TestCase):
                 winapi.set_starts_with_windows(False)
                 self.assertNotIn("DeskWidgets", saved)
                 self.assertFalse(winapi.starts_with_windows())
+
+    def test_unpackaged_process_reports_not_packaged(self):
+        self.assertFalse(winapi.is_packaged())
+
+    def test_packaged_skips_explicit_aumid_and_uses_msix_startup_task(self):
+        with mock.patch.object(winapi, "is_packaged", return_value=True):
+            with mock.patch.object(
+                winapi.shell32, "SetCurrentProcessExplicitAppUserModelID"
+            ) as set_aumid:
+                self.assertEqual(winapi.set_app_user_model_id(), 0)
+                set_aumid.assert_not_called()
+            with mock.patch.object(winapi, "_msix_startup_enabled", return_value=True) as read_fn:
+                self.assertTrue(winapi.starts_with_windows())
+                read_fn.assert_called_once()
+            with mock.patch.object(winapi, "_set_msix_startup_enabled") as set_fn:
+                winapi.set_starts_with_windows(True)
+                winapi.set_starts_with_windows(False)
+                self.assertEqual(set_fn.call_args_list, [mock.call(True), mock.call(False)])
