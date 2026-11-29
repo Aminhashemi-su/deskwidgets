@@ -203,7 +203,7 @@ class Fonts:
         display = family("Segoe UI Variable Display", "Segoe UI")
         text = family("Segoe UI Variable Text", "Segoe UI")
         small = family("Segoe UI Variable Small", "Segoe UI")
-        fluent = family("Segoe Fluent Icons", "Segoe UI")
+        fluent = family("Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI")
         self.title = make(family("Segoe UI Variable Display Semib", "Segoe UI Semibold"), 16)
         self.year = make(display, 16)
         self.date = make(family("Segoe UI Variable Display Semib", "Segoe UI Semibold"), 40)

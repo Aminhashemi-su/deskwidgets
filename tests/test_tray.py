@@ -118,3 +118,42 @@ class StartupCommandTests(unittest.TestCase):
         self.assertIn("pythonw.exe", command)
         self.assertIn("run.pyw", command)
         self.assertTrue(command.startswith('"'))
+
+    def test_tray_retries_nim_add_on_timer_when_taskbar_not_ready(self):
+        from unittest import mock
+        from deskwidgets import tray as tray_mod
+
+        attempts = []
+
+        def fake_notify(action, _data):
+            attempts.append(action)
+            # First NIM_ADD fails (taskbar not ready at login), retry succeeds.
+            if action == tray_mod.NIM_ADD and len(attempts) == 1:
+                return False
+            return True
+
+        with (
+            mock.patch.object(tray_mod.shell32, "Shell_NotifyIconW", side_effect=fake_notify),
+            mock.patch.object(tray_mod.user32, "SetTimer", return_value=1) as set_timer,
+            mock.patch.object(tray_mod.user32, "KillTimer", return_value=True) as kill_timer,
+        ):
+            t = Tray(
+                post=lambda _fn: None,
+                on_show=lambda: None,
+                on_exit=lambda: None,
+                on_calendar=lambda _s: None,
+                on_todo=lambda _s: None,
+                on_refresh=lambda: None,
+                on_startup=lambda _e: None,
+                show_calendar=True,
+                show_todo=True,
+                startup=False,
+            )
+            try:
+                self.assertFalse(t.added)
+                set_timer.assert_called_once()
+                t.on_message(tray_mod.WM_TIMER, 1, 0)
+                self.assertTrue(t.added)
+                self.assertGreaterEqual(kill_timer.call_count, 1)
+            finally:
+                t.remove()

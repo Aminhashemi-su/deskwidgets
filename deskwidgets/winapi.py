@@ -56,6 +56,7 @@ DESKTOP_SWITCHDESKTOP = 0x0100
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 ERROR_ALREADY_EXISTS = 183
 INFINITE = 0xFFFFFFFF
+ASFW_ANY = 0xFFFFFFFF
 MUTEX_NAME = "Local\\DeskWidgets.Instance"
 EVENT_NAME = "Local\\DeskWidgets.Show"
 
@@ -77,6 +78,7 @@ _ENUMWND = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
 _hook = None
 _hook_proc = None
+_lifted = False
 _cards = {}
 _cards_lock = threading.Lock()
 _timers_lock = threading.Lock()
@@ -172,6 +174,10 @@ def _bind():
     user32.GetAncestor.restype = ctypes.c_void_p
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    user32.AllowSetForegroundWindow.restype = wintypes.BOOL
     user32.SetWinEventHook.argtypes = [
         ctypes.c_uint,
         ctypes.c_uint,
@@ -330,12 +336,17 @@ def work_area():
     return rect.left, rect.top, rect.right, rect.bottom
 
 
-def on_screen(x, y, width):
-    """True when the top-left and top-right corners hit a monitor."""
+def on_screen(x, y, width, header_height=40):
+    """True when the card's draggable header span hits a monitor."""
     flags = 0  # MONITOR_DEFAULTTONULL
-    left = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), flags)
-    right = user32.MonitorFromPoint(wintypes.POINT(int(x + width - 1), int(y)), flags)
-    return bool(left) and bool(right)
+    x1, x2 = int(x), int(x + max(1, width) - 1)
+    y1, y2 = int(y), int(y + max(1, header_height) - 1)
+    return (
+        bool(user32.MonitorFromPoint(wintypes.POINT(x1, y1), flags))
+        and bool(user32.MonitorFromPoint(wintypes.POINT(x2, y1), flags))
+        and bool(user32.MonitorFromPoint(wintypes.POINT(x1, y2), flags))
+        and bool(user32.MonitorFromPoint(wintypes.POINT(x2, y2), flags))
+    )
 
 
 def session_locked():
@@ -524,17 +535,41 @@ def restack_desktop():
     """
     with _cards_lock:
         cards = [(info["layer"], hwnd) for hwnd, info in _cards.items() if not info["pinned"]]
+    if _lifted:
+        for _layer, hwnd in sorted(cards):
+            _z(hwnd, HWND_TOPMOST)
+        return
     _place_band(cards)
 
 
-def lift_cards(hwnds):
-    """Put these cards above other windows for a moment, without activating them."""
-    for hwnd in hwnds:
-        _z(int(hwnd), HWND_TOPMOST)
+def cards_have_foreground():
+    """True when one of the registered widget cards owns foreground focus."""
+    front = user32.GetForegroundWindow()
+    if not front:
+        return False
+    root = int(user32.GetAncestor(front, GA_ROOT) or front)
+    return root in _our_hwnds()
+
+
+def lift_cards(hwnds, focus=False):
+    """Put these cards above other windows; return True when foreground focus landed on a card."""
+    global _lifted
+    ordered = [int(hwnd) for hwnd in hwnds if hwnd]
+    if not ordered:
+        return False
+    _lifted = True
+    for hwnd in ordered:
+        _z(hwnd, HWND_TOPMOST)
+    if not focus:
+        return False
+    user32.SetForegroundWindow(ctypes.c_void_p(ordered[-1]))
+    return cards_have_foreground()
 
 
 def settle_cards():
     """Pinned cards stay on top. The others return to just above the desktop."""
+    global _lifted
+    _lifted = False
     with _cards_lock:
         cards = {card: dict(info) for card, info in _cards.items()}
     for _layer, card in sorted(
@@ -609,7 +644,8 @@ def install_hook():
 
 
 def unhook():
-    global _hook, _hook_proc
+    global _hook, _hook_proc, _lifted
+    _lifted = False
     _cancel_rechecks()
     _release_all_owners()
     if _hook:
@@ -628,6 +664,7 @@ def claim_instance(on_show):
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         kernel32.CloseHandle(_mutex)
         _mutex = None
+        user32.AllowSetForegroundWindow(ASFW_ANY)
         event = kernel32.CreateEventW(None, False, False, EVENT_NAME)
         if event:
             kernel32.SetEvent(event)
@@ -940,6 +977,7 @@ def _release_all_owners():
 
 
 def _on_foreground(_hook_handle, _event, hwnd, _obj, _child, _thread, _time):
+    global _lifted
     if not hwnd:
         return
     root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
@@ -948,6 +986,7 @@ def _on_foreground(_hook_handle, _event, hwnd, _obj, _child, _thread, _time):
         if root_id in _cards:
             return
         cards = {card: dict(info) for card, info in _cards.items()}
+    _lifted = False
     if _class_name(root_id) in ("Progman", "WorkerW"):
         _cancel_rechecks()
         for _layer, card in sorted((info["layer"], card) for card, info in cards.items()):

@@ -46,8 +46,10 @@ class Auth:
         self._pii_off = False
 
     def silent_token(self, force_refresh=False):
+        stale_token = None
         with self._lock:
             if force_refresh:
+                stale_token = self._access_token
                 self._access_token = None
                 self._access_until = 0.0
             elif self._access_token and time.monotonic() < self._access_until:
@@ -61,7 +63,7 @@ class Auth:
         account = _read_account(account_id, corr_id)
         if account is None:
             return None
-        params = _auth_params()
+        params = _auth_params(renew_token=stale_token)
         cb = pymsalruntime.CallbackData()
         pymsalruntime.acquire_token_silently(
             params, corr_id, account, lambda res, data=cb: data.complete(res)
@@ -185,10 +187,12 @@ class Auth:
         return token
 
 
-def _auth_params():
+def _auth_params(renew_token=None):
     params = pymsalruntime.MSALRuntimeAuthParameters(config.CLIENT_ID, config.AUTHORITY)
     params.set_redirect_uri(_BROKER_REDIRECT_URI)
     params.set_requested_scopes(list(config.SCOPES))
+    if isinstance(renew_token, str) and renew_token:
+        params.set_access_token_to_renew(renew_token)
     params.set_additional_parameter("msal_client_sku", _SKU)
     params.set_additional_parameter("msal_client_ver", _SKU_VER)
     return params

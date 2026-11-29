@@ -81,3 +81,71 @@ class StartupCommandTests(unittest.TestCase):
         # RoGetActivationFactory) on a background MTA thread; unpackaged returns False.
         self.assertFalse(winapi._msix_startup_enabled())
         self.assertFalse(winapi._set_msix_startup_enabled(False))
+
+    def test_msix_manifest_passes_isolated_flags_and_startup_flag(self):
+        import os
+        import xml.etree.ElementTree as ET
+
+        manifest = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "packaging",
+            "msix",
+            "AppxManifest.xml",
+        )
+        root = ET.parse(manifest).getroot()
+        ns = {
+            "m": "http://schemas.microsoft.com/appx/manifest/foundation/windows10",
+            "uap10": "http://schemas.microsoft.com/appx/manifest/uap/windows10/10",
+            "desktop": "http://schemas.microsoft.com/appx/manifest/desktop/windows10",
+        }
+        app_el = root.find("m:Applications/m:Application", ns)
+        ext_el = app_el.find("m:Extensions/desktop:Extension", ns)
+        uap10_params = "{http://schemas.microsoft.com/appx/manifest/uap/windows10/10}Parameters"
+        self.assertEqual(app_el.attrib[uap10_params], "-B -I -m deskwidgets")
+        self.assertEqual(ext_el.attrib[uap10_params], "-B -I -m deskwidgets --startup")
+
+    def test_interactive_start_raises_cards_while_background_startup_stays_quiet(self):
+        from deskwidgets.app import App
+
+        for bg, expected in ((False, [True]), (True, [])):
+            app = App.__new__(App)
+            app._background_launch = bg
+            app._signed_out = True
+            app._ready = False
+            app._trim_after = None
+            app.root = mock.Mock()
+            app.root.after.return_value = "t1"
+            raised = []
+            app._raise_briefly = lambda focus=False, r=raised: r.append(focus)
+            app.start()
+            self.assertEqual(raised, expected)
+
+    def test_show_cards_restores_both_cards_when_both_were_hidden(self):
+        from deskwidgets.app import App
+
+        app = App.__new__(App)
+        app._calendar_shown = False
+        app._todo_shown = False
+        app._stacked = True
+        app._signed_in = False
+        app._origins = ((100, 100), (100, 350))
+        app._sizes = ((320, 200), (320, 260))
+        app._tray = mock.Mock(show_calendar=False, show_todo=False)
+        app._calendar = mock.Mock()
+        app._todo = mock.Mock()
+        app._place_stacked_todo = mock.Mock()
+        app._remember = mock.Mock()
+        saved = []
+        raised = []
+        app._save = lambda: saved.append((app._calendar_shown, app._todo_shown))
+        app._raise_briefly = lambda focus=False: raised.append(focus)
+
+        app.show_cards()
+        self.assertTrue(app._calendar_shown)
+        self.assertTrue(app._todo_shown)
+        self.assertTrue(app._tray.show_calendar)
+        self.assertTrue(app._tray.show_todo)
+        app._calendar.show_on_screen.assert_called_once_with((100, 100), (320, 200))
+        app._todo.show_on_screen.assert_called_once_with((100, 350), (320, 260))
+        self.assertEqual(saved, [(True, True)])
+        self.assertEqual(raised, [True])

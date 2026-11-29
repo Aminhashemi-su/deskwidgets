@@ -34,6 +34,26 @@ class ThemeTests(unittest.TestCase):
     def test_more_glyph_is_the_fluent_icon(self):
         self.assertEqual(theme.MORE, "\uE712")
 
+    def test_fonts_falls_back_to_segoe_mdl2_assets_when_fluent_icons_missing(self):
+        from unittest import mock
+
+        def fake_font(root=None, family="", size=0):
+            return (family, size)
+
+        with (
+            mock.patch.object(theme.tkfont, "families", return_value=("Segoe MDL2 Assets", "Segoe UI")),
+            mock.patch.object(theme.tkfont, "Font", side_effect=fake_font),
+        ):
+            fonts = theme.Fonts(root=None, scale=1.0)
+        for attr, px_size in (
+            ("icon9", -9),
+            ("icon10", -10),
+            ("icon12", -12),
+            ("icon13", -13),
+            ("icon28", -28),
+        ):
+            self.assertEqual(getattr(fonts, attr), ("Segoe MDL2 Assets", px_size))
+
     def test_month_card_stays_between_288_and_560(self):
         self.assertEqual(theme.month_card_height(0), 288)
         self.assertEqual(theme.month_card_height(8), 288)

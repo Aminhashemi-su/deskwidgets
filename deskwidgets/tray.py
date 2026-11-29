@@ -17,6 +17,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 WM_NULL = 0x0000
 WM_CONTEXTMENU = 0x007B
+WM_TIMER = 0x0113
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
@@ -180,6 +181,10 @@ def _bind():
     user32.DispatchMessageW.restype = ctypes.c_ssize_t
     user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    user32.KillTimer.restype = wintypes.BOOL
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NotifyIconData)]
@@ -252,6 +257,7 @@ class Tray:
         self._icon = None
         self.added = False
         self._version4 = False
+        self._retries_left = 0
         self._shown_at = 0.0
         self._menu_at = 0.0
         self._ready = threading.Event()
@@ -270,6 +276,15 @@ class Tray:
             return 0
         if msg == self._taskbar_message:
             self._add()
+            return 0
+        if msg == WM_TIMER and int(wparam) == 1:
+            if self.added or self._retries_left <= 0:
+                user32.KillTimer(self._hwnd, 1)
+                return 0
+            self._retries_left -= 1
+            self._add(retrying=True)
+            if self.added or self._retries_left <= 0:
+                user32.KillTimer(self._hwnd, 1)
             return 0
         if msg != CALLBACK_MESSAGE:
             return None
@@ -304,6 +319,9 @@ class Tray:
     def remove(self):
         """NIM_DELETE. Any thread may call it. The window thread needs no teardown."""
         global _active
+        self._retries_left = 0
+        if self._hwnd:
+            user32.KillTimer(self._hwnd, 1)
         if self.added and self._hwnd:
             data = self._data(0)
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(data))
@@ -378,7 +396,7 @@ class Tray:
         if command:
             self.apply(int(command))
 
-    def _add(self):
+    def _add(self, retrying=False):
         if not self._hwnd or not self._icon:
             return
         flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
@@ -386,7 +404,12 @@ class Tray:
         if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(data)):
             print(f"tray icon add failed ({ctypes.get_last_error()})", flush=True)
             self.added = False
+            if not retrying:
+                self._retries_left = 8
+                user32.SetTimer(self._hwnd, 1, 1500, None)
             return
+        self._retries_left = 0
+        user32.KillTimer(self._hwnd, 1)
         data.uVersion = NOTIFYICON_VERSION_4
         self._version4 = bool(shell32.Shell_NotifyIconW(NIM_SETVERSION, ctypes.byref(data)))
         if not self._version4:

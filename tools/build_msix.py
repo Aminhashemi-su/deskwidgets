@@ -200,12 +200,36 @@ def pack(makeappx: str):
     return out_msix
 
 
+def _find_site_packages():
+    import site
+
+    candidates = [Path(sys.prefix) / "Lib" / "site-packages"]
+    for getter in (getattr(site, "getsitepackages", None), getattr(site, "getusersitepackages", None)):
+        if getter is None:
+            continue
+        res = getter()
+        for entry in ([res] if isinstance(res, str) else res):
+            candidates.append(Path(entry))
+    candidates.append(STAGE_DIR / "python" / "Lib" / "site-packages")
+    for path in candidates:
+        if path.is_dir() and any(p.name.lower().startswith("pymsalruntime") for p in path.iterdir()):
+            return path
+    raise RuntimeError(
+        f"Run this script with a Python 3.14 environment containing pymsalruntime (checked {candidates})"
+    )
+
+
 def main():
-    site_src = Path(sys.prefix) / "Lib" / "site-packages"
-    if not site_src.is_dir() or not any(p.name.lower().startswith("pymsalruntime") for p in site_src.iterdir()):
-        raise RuntimeError(f"Run this script with a Python venv containing pymsalruntime (checked {site_src})")
-    print("Staging MSIX payload...")
-    stage(site_src)
+    import tempfile
+
+    site_src = _find_site_packages()
+    with tempfile.TemporaryDirectory() as tmp_site:
+        if STAGE_DIR in site_src.parents:
+            tmp_path = Path(tmp_site)
+            _copy_pymsalruntime(site_src, tmp_path)
+            site_src = tmp_path
+        print("Staging MSIX payload...")
+        stage(site_src)
     print("Running isolated smoke test from System32...")
     smoke_test()
     makeappx = find_makeappx()

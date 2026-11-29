@@ -178,9 +178,15 @@ class DirectAuthTests(unittest.TestCase):
             self.assertEqual(client.silent_token(), "tok-1")
             self.assertEqual(acquire_mock.call_count, 0)
 
-            # Force refresh (on 401) calls acquire_token_silently.
-            self.assertEqual(client.silent_token(force_refresh=True), "tok-2")
-            self.assertEqual(acquire_mock.call_count, 1)
+            # Force refresh (on 401) passes stale token via _auth_params(renew_token=...).
+            with mock.patch.object(
+                auth,
+                "_auth_params",
+                wraps=auth._auth_params,
+            ) as params_spy:
+                self.assertEqual(client.silent_token(force_refresh=True), "tok-2")
+                self.assertEqual(acquire_mock.call_count, 1)
+                params_spy.assert_called_once_with(renew_token="tok-1")
 
             client.sign_out()
             self.assertEqual(len(signed_out), 1)

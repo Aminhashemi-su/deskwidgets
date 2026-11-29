@@ -2,6 +2,8 @@
 
 import gc
 import os
+import sys
+import threading
 import time
 import tkinter as tk
 from datetime import date, datetime
@@ -17,9 +19,10 @@ from deskwidgets.worker import Worker
 
 
 class App:
-    def __init__(self, root, scale):
+    def __init__(self, root, scale, background_launch=False):
         self.root = root
         self.scale = scale
+        self._background_launch = bool(background_launch)
         self._auth = Auth()
         self._graph = Graph()
         self._google = GoogleCal(self._graph.session)
@@ -39,6 +42,11 @@ class App:
         self._task_order = dict(saved.task_order)
         self._calendar_shown = saved.show_calendar
         self._todo_shown = saved.show_todo
+        restored_cards = False
+        if not self._background_launch and not self._calendar_shown and not self._todo_shown:
+            self._calendar_shown = True
+            self._todo_shown = True
+            restored_cards = True
         self._signed_out = saved.signed_out
         self._signed_in = False
         self._ready = False
@@ -165,9 +173,19 @@ class App:
         self._calendar.canvas.bind("<FocusIn>", lambda event: self._on_focus("calendar", event))
         self._todo.canvas.bind("<FocusIn>", lambda event: self._on_focus("tasks", event))
         self._todo.entry.bind("<FocusIn>", lambda event: self._on_focus("tasks", event))
+        if restored_cards:
+            self._save()
 
     def show_cards(self):
-        """Show the cards the user left enabled, and lift them above other windows briefly."""
+        """Show the cards the user left enabled, and lift them above other windows."""
+        restored = False
+        if not self._calendar_shown and not self._todo_shown:
+            self._calendar_shown = True
+            self._todo_shown = True
+            if self._tray is not None:
+                self._tray.show_calendar = True
+                self._tray.show_todo = True
+            restored = True
         if self._calendar_shown:
             self._calendar.show_on_screen(self._origins[0], self._sizes[0])
         if self._todo_shown:
@@ -175,21 +193,45 @@ class App:
                 self._place_stacked_todo()
                 self._remember()
             self._todo.show_on_screen(self._origins[1], self._sizes[1])
-        self._raise_briefly()
+        if restored:
+            self._save()
+        self._raise_briefly(focus=True)
+        if restored and self._signed_in:
+            now = time.monotonic()
+            need_cal = schedule.focus_due(self._cal_at, now, config.FOCUS_REFRESH_SEC)
+            need_tasks = not (self._edits or self._todo.has_pending_edit()) and schedule.focus_due(
+                self._task_at, now, config.FOCUS_REFRESH_SEC
+            )
+            if need_cal or need_tasks:
+                self._load(
+                    "refresh",
+                    clear=False,
+                    hwnd=self._calendar.hwnd if need_cal else self._todo.hwnd,
+                    with_tasks=need_tasks,
+                    tasks_only=not need_cal,
+                    background=True,
+                )
 
-    def _raise_briefly(self):
+    def _raise_briefly(self, focus=False):
         hwnds = []
         if self._calendar_shown:
             hwnds.append(self._calendar.hwnd)
         if self._todo_shown:
             hwnds.append(self._todo.hwnd)
-        winapi.lift_cards(hwnds)
+        if not hwnds:
+            return
+        focused = winapi.lift_cards(hwnds, focus=focus)
         if self._settle_after is not None:
             self.root.after_cancel(self._settle_after)
-        self._settle_after = self.root.after(800, self._settle_raised)
+            self._settle_after = None
+        if not focused:
+            self._settle_after = self.root.after(4000, self._settle_raised)
 
     def _settle_raised(self):
         self._settle_after = None
+        if self._calendar._over or self._todo._over or winapi.cards_have_foreground():
+            self._settle_after = self.root.after(1500, self._settle_raised)
+            return
         winapi.settle_cards()
 
     def _hide_calendar(self):
@@ -208,7 +250,7 @@ class App:
                 self._place_stacked_todo()
                 self._remember()
             self._save()
-            self._raise_briefly()
+            self._raise_briefly(focus=True)
             if self._signed_in and schedule.focus_due(
                 self._cal_at, time.monotonic(), config.FOCUS_REFRESH_SEC
             ):
@@ -228,7 +270,7 @@ class App:
                 self._remember()
             self._todo.show_on_screen(self._origins[1], self._sizes[1])
             self._save()
-            self._raise_briefly()
+            self._raise_briefly(focus=True)
             if (
                 self._signed_in
                 and not (self._edits or self._todo.has_pending_edit())
@@ -324,6 +366,8 @@ class App:
         self._load("refresh", clear=False, hwnd=self._todo.hwnd, with_tasks=True, tasks_only=True)
 
     def start(self):
+        if not self._background_launch:
+            self._raise_briefly(focus=True)
         if not self._signed_out:
             self._load("startup", clear=True, hwnd=self._calendar.hwnd, with_tasks=True)
         self._ready = True
@@ -540,6 +584,8 @@ class App:
                     self._finish_calendar(cal_gen, "err", None, clear, 0, None)
                 if current_task:
                     self._finish_tasks(task_gen, None, 0, None)
+                if mode == "interactive":
+                    self._raise_briefly(focus=True)
                 return
             if not value or value[0] == "out":
                 if current_cal:
@@ -547,6 +593,8 @@ class App:
                 if current_task:
                     self._task_busy = False
                 self._show_signed_out()
+                if mode == "interactive":
+                    self._raise_briefly(focus=True)
                 return
             _tag, name, cal, tasks, google = value
             was_out = self._signed_out
@@ -573,6 +621,8 @@ class App:
             if current_task and tasks is not None:
                 task_load, status, retry = tasks
                 self._finish_tasks(task_gen, task_load, status, retry)
+            if mode == "interactive":
+                self._raise_briefly(focus=True)
 
         self._worker.submit(work, done)
 
@@ -1153,13 +1203,19 @@ def _saved(status):
     return isinstance(status, int) and 200 <= status < 300
 
 
-def main():
-    holder = {}
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    background_launch = "--startup" in args
+    holder = {"pending_show": False}
+    holder_lock = threading.Lock()
 
     def on_show():
-        app = holder.get("app")
-        if app is not None:
-            app._worker.post(lambda _value, _error: app.show_cards())
+        with holder_lock:
+            app = holder.get("app")
+            if app is None:
+                holder["pending_show"] = True
+                return
+        app._worker.post(lambda _value, _error: app.show_cards())
 
     if not winapi.claim_instance(on_show):
         return
@@ -1177,13 +1233,18 @@ def main():
     except tk.TclError:
         pass
     try:
-        app = App(root, scale)
+        app = App(root, scale, background_launch=background_launch)
     except Exception as exc:
         log.record(log.error_kind(exc))
         raise
-    holder["app"] = app
+    with holder_lock:
+        holder["app"] = app
+        pending_show = holder["pending_show"]
+        holder["pending_show"] = False
     winapi.watch_personalize(
         lambda: app._worker.post(lambda _value, _error: app.follow_windows_theme())
     )
     root.after(0, app.start)
+    if pending_show:
+        root.after(0, app.show_cards)
     root.mainloop()

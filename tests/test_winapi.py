@@ -245,6 +245,7 @@ class CardWindowTests(unittest.TestCase):
 
 class DesktopZOrderTests(unittest.TestCase):
     def tearDown(self):
+        winapi._lifted = False
         winapi._cancel_rechecks()
         with winapi._timers_lock:
             for timer in winapi._release_timers.values():
@@ -331,3 +332,48 @@ class DesktopZOrderTests(unittest.TestCase):
         )
         # Re-placed with To Do above Calendar after ownership lift
         self.assertEqual(placed[-2:], [(todo, other), (cal, todo)])
+
+    def test_lifted_cards_stay_topmost_across_restack_until_other_window_focused(self):
+        cal, todo, other_app = 1001, 1002, 3001
+        winapi.register_card(cal, pinned=False, layer=0)
+        winapi.register_card(todo, pinned=False, layer=1)
+        z_calls = []
+        band_calls = []
+
+        with (
+            patch.object(winapi, "_z", side_effect=lambda h, pos: z_calls.append((int(h), int(pos)))),
+            patch.object(winapi, "_place_band", side_effect=lambda cards: band_calls.append(list(cards))),
+            patch.object(winapi.user32, "SetForegroundWindow", return_value=True),
+            patch.object(winapi.user32, "GetForegroundWindow", return_value=todo),
+            patch.object(winapi.user32, "GetAncestor", side_effect=lambda h, _f: h),
+            patch.object(winapi, "_class_name", return_value="Chrome_WidgetWin_1"),
+        ):
+            self.assertTrue(winapi.lift_cards([cal, todo], focus=True))
+            self.assertTrue(winapi._lifted)
+            # Restacking while lifted keeps cards topmost instead of dropping behind apps.
+            z_calls.clear()
+            winapi.restack_desktop()
+            self.assertEqual(z_calls, [(cal, winapi.HWND_TOPMOST), (todo, winapi.HWND_TOPMOST)])
+            self.assertEqual(band_calls, [])
+
+            # Focusing one of our own cards keeps _lifted active.
+            winapi._on_foreground(0, 0, cal, 0, 0, 0, 0)
+            self.assertTrue(winapi._lifted)
+
+            # Focusing another app clears _lifted and settles back to desktop band.
+            z_calls.clear()
+            winapi._on_foreground(0, 0, other_app, 0, 0, 0, 0)
+            self.assertFalse(winapi._lifted)
+            self.assertIn((cal, winapi.HWND_NOTOPMOST), z_calls)
+            self.assertIn((todo, winapi.HWND_NOTOPMOST), z_calls)
+            self.assertEqual(len(band_calls), 1)
+
+    def test_on_screen_requires_full_header_height_on_monitor(self):
+        def fake_monitor(pt, _flags):
+            return 1 if (0 <= pt.x < 1920 and 0 <= pt.y < 1080) else 0
+
+        with patch.object(winapi.user32, "MonitorFromPoint", side_effect=fake_monitor):
+            self.assertTrue(winapi.on_screen(100, 100, 320))
+            self.assertTrue(winapi.on_screen(1600, 1040, 320))
+            # y=1075 has top pixel on-screen, but header extends past y=1080 -> off-screen.
+            self.assertFalse(winapi.on_screen(100, 1075, 320))
