@@ -9,6 +9,8 @@ import re
 import threading
 from datetime import datetime
 
+from deskwidgets import config
+
 _LIMIT = 256 * 1024
 _KIND = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,40}$")
 _REQUEST_ID = re.compile(r"^[0-9a-fA-F-]{8,64}$")
@@ -18,7 +20,7 @@ _lock = threading.Lock()
 
 def path():
     root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(root, "DeskWidgets", "log.txt")
+    return os.path.join(root, config.APP_NAME, "log.txt")
 
 
 def safe_kind(kind):

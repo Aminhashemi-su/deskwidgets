@@ -14,7 +14,7 @@ import time
 from datetime import date, datetime, timedelta
 from urllib.parse import quote, urlparse
 
-from deskwidgets import log, schedule, winapi, winhttp
+from deskwidgets import config, log, schedule, winapi, winhttp
 from deskwidgets.graph import CalendarLoad, place_label
 from deskwidgets.model import CalendarInfo, Event, colour_for, utc_stamp
 
@@ -345,7 +345,7 @@ class GoogleCal:
 
 def folder():
     root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(root, "DeskWidgets")
+    return os.path.join(root, config.APP_NAME)
 
 
 def client_path():

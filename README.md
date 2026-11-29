@@ -57,7 +57,7 @@ The app signs in with a personal Microsoft account. The client ID in `deskwidget
 ### Google Calendar (optional, when running from source)
 
 1. In Google Cloud, create an OAuth client of type **Desktop app** with the `calendar.readonly` scope.
-2. Save its JSON file as `%LocalAppData%\DeskWidgets\google_client.json`.
+2. Save its JSON file as `%LocalAppData%\DeskLiteWidgets\google_client.json`.
 3. On the calendar card, open the **…** menu and choose **Connect Google Calendar**.
 
 ## Building the MSIX package

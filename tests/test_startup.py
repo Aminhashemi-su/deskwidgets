@@ -52,10 +52,10 @@ class StartupCommandTests(unittest.TestCase):
             ):
                 self.assertFalse(winapi.starts_with_windows())
                 winapi.set_starts_with_windows(True)
-                self.assertEqual(saved.get("DeskWidgets"), command)
+                self.assertEqual(saved.get("DeskLiteWidgets"), command)
                 self.assertTrue(winapi.starts_with_windows())
                 winapi.set_starts_with_windows(False)
-                self.assertNotIn("DeskWidgets", saved)
+                self.assertNotIn("DeskLiteWidgets", saved)
                 self.assertFalse(winapi.starts_with_windows())
 
     def test_unpackaged_process_reports_not_packaged(self):

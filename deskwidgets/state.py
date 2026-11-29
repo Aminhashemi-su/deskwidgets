@@ -8,12 +8,14 @@ corrupt file means the defaults. The write is atomic: a temp file, then replace.
 import json
 import os
 
+from deskwidgets import config
+
 LAYOUTS = ("upnext", "month")
 
 
 def path():
     root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(root, "DeskWidgets", "state.json")
+    return os.path.join(root, config.APP_NAME, "state.json")
 
 
 class State:

@@ -6,6 +6,8 @@ import threading
 import winreg
 from ctypes import wintypes
 
+from deskwidgets import config
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -57,8 +59,8 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x01
 ERROR_ALREADY_EXISTS = 183
 INFINITE = 0xFFFFFFFF
 ASFW_ANY = 0xFFFFFFFF
-MUTEX_NAME = "Local\\DeskWidgets.Instance"
-EVENT_NAME = "Local\\DeskWidgets.Show"
+MUTEX_NAME = f"Local\\{config.APP_NAME}.Instance"
+EVENT_NAME = f"Local\\{config.APP_NAME}.Show"
 
 # Shadow style: "dwm" is a 1 px DwmExtendFrameIntoClientArea margin.
 # "class" is CS_DROPSHADOW. "border" is a 1 px grey edge and no shadow.
@@ -682,7 +684,7 @@ def claim_instance(on_show):
 
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_RUN_VALUE = "DeskWidgets"
+_RUN_VALUE = config.APP_NAME
 
 
 def app_command():

@@ -11,6 +11,8 @@ import threading
 import time
 from ctypes import wintypes
 
+from deskwidgets import config
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -52,8 +54,8 @@ TPM_RIGHTBUTTON = 0x0002
 TPM_RETURNCMD = 0x0100
 
 ERROR_CLASS_ALREADY_EXISTS = 1410
-_CLASS_NAME = "DeskWidgets.Tray"
-_TIP = "DeskWidgets"
+_CLASS_NAME = f"{config.APP_NAME}.Tray"
+_TIP = config.TRAY_TIP
 _ICON_ID = 1
 
 CMD_CALENDAR = 1
