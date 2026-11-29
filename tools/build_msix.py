@@ -5,8 +5,10 @@ and the deskwidgets app (v1: Outlook Calendar + Microsoft To Do only).
 Microsoft Store signs the MSIX during certification.
 """
 
+import compileall
 import glob
 import os
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -18,7 +20,8 @@ MANIFEST_SRC = ROOT / "packaging" / "msix" / "AppxManifest.xml"
 DIST_DIR = ROOT / "dist"
 STAGE_DIR = DIST_DIR / "msix_stage"
 
-# Standard-library packages not needed at runtime (keeps MSIX small and clean).
+# Standard-library packages and modules the app never imports (keeps the MSIX small).
+# The smoke tests below import everything the app needs from the trimmed runtime.
 _SKIP_STDLIB = frozenset({
     "__pycache__",
     "ensurepip",
@@ -29,6 +32,28 @@ _SKIP_STDLIB = frozenset({
     "test",
     "turtledemo",
     "venv",
+    # packages
+    "__phello__", "_pyrepl", "asyncio", "concurrent", "curses", "dbm", "html", "http",
+    "multiprocessing", "pathlib", "sqlite3", "tomllib", "unittest", "wsgiref", "xml",
+    "xmlrpc", "zipfile", "zoneinfo",
+    # modules
+    "__hello__.py", "_aix_support.py", "_android_support.py", "_apple_support.py",
+    "_ios_support.py", "_osx_support.py", "_pydecimal.py", "_pyio.py", "antigravity.py",
+    "bdb.py", "compileall.py", "cProfile.py", "decimal.py", "difflib.py", "doctest.py",
+    "ftplib.py", "imaplib.py", "mailbox.py", "modulefinder.py", "pdb.py", "pickletools.py",
+    "poplib.py", "profile.py", "pstats.py", "py_compile.py", "pyclbr.py", "pydoc.py",
+    "smtplib.py", "tabnanny.py", "tarfile.py", "this.py", "timeit.py", "trace.py",
+    "tracemalloc.py", "turtle.py", "webbrowser.py", "zipapp.py",
+})
+
+# Extension modules and DLLs the app never loads. TLS goes through WinHTTP, so OpenSSL is
+# not needed; hashlib falls back to its built-in implementations.
+_SKIP_DLLS = frozenset({
+    "libcrypto-3.dll", "libssl-3.dll", "_ssl.pyd", "_hashlib.pyd",
+    "_sqlite3.pyd", "sqlite3.dll", "_decimal.pyd", "_elementtree.pyd", "pyexpat.pyd",
+    "_multiprocessing.pyd", "_overlapped.pyd", "_asyncio.pyd", "_lzma.pyd", "_bz2.pyd",
+    "_zstd.pyd", "_remote_debugging.pyd", "winsound.pyd", "_uuid.pyd", "_zoneinfo.pyd",
+    "python.cat",
 })
 
 _MSIX_MANIFEST_ASSETS = (
@@ -70,8 +95,17 @@ def _copy_python_runtime(py_base: Path, dst_py: Path):
             if item.name.lower() in {"python.exe", "pythonw.exe"} or item.suffix.lower() == ".dll":
                 shutil.copy2(item, dst_py / item.name)
 
-    # Copy DLLs/ (pyd extensions including _tkinter.pyd, tcl86t.dll, tk86t.dll, etc.)
-    shutil.copytree(py_base / "DLLs", dst_py / "DLLs", ignore=_ignore_pycache)
+    # Python's license also carries the Tcl/Tk, libffi, zlib and mpdecimal notices.
+    shutil.copy2(py_base / "LICENSE.txt", dst_py / "LICENSE.txt")
+
+    # Copy DLLs/ (pyd extensions including _tkinter.pyd and the Tcl/Tk DLLs), minus unused ones.
+    shutil.copytree(
+        py_base / "DLLs",
+        dst_py / "DLLs",
+        ignore=lambda d, names: [
+            n for n in names if n in _SKIP_DLLS or n == "__pycache__" or n.endswith(".pyc")
+        ],
+    )
 
     # Copy tcl/ if present (Python 3.14 embeds Tcl/Tk via zipfs inside DLLs/)
     if (py_base / "tcl").is_dir():
@@ -112,6 +146,27 @@ def _copy_pymsalruntime(site_packages_src: Path, dst_site: Path):
                 shutil.copy2(item, target)
     if not found:
         raise FileNotFoundError(f"pymsalruntime not found in {site_packages_src}")
+    _patch_pymsalruntime_platform(dst_site / "pymsalruntime" / "__init__.py")
+
+
+def _patch_pymsalruntime_platform(init_py: Path):
+    """pymsalruntime only asks platform.system() whether it runs on Linux.
+
+    On Windows that is a WMI query at every launch, and if WMI is broken it falls back to
+    running `cmd /c ver`, which flashes a console under pythonw and is blocked in S mode.
+    sys.platform answers the same question for free. Fail loudly if a new pymsalruntime
+    changes this code, so the patch gets reviewed.
+    """
+    text = init_py.read_text(encoding="utf-8")
+    if 'sys.platform.startswith("linux")' in text and "import platform" not in text:
+        return  # already patched (staged copy reused as the source)
+    if "import platform" not in text or 'platform.system() == "Linux"' not in text:
+        raise RuntimeError(f"pymsalruntime changed; review the platform patch in {init_py}")
+    text = text.replace("import platform", "import sys", 1)
+    text = text.replace('platform.system() == "Linux"', 'sys.platform.startswith("linux")')
+    if "import platform" in text or "platform.system" in text:
+        raise RuntimeError(f"pymsalruntime still uses platform after patching: {init_py}")
+    init_py.write_text(text, encoding="utf-8")
 
 
 def stage(site_packages_src: Path):
@@ -149,9 +204,38 @@ def stage(site_packages_src: Path):
     (dst_site / "deskwidgets.pth").write_text("..\\..\\..\\app\n", encoding="utf-8")
 
 
-def smoke_test():
-    staged_python = STAGE_DIR / "python" / "python.exe"
-    env = {
+_SMOKE_CODE = """
+import codecs, email.utils, hashlib, json, os, sys, traceback, urllib.parse
+import tkinter, pymsalruntime
+import deskwidgets.app, deskwidgets.auth, deskwidgets.graph, deskwidgets.googlecal
+import deskwidgets.log, deskwidgets.tray, deskwidgets.winapi
+r = tkinter.Tk(); r.withdraw(); r.destroy()
+assert deskwidgets.winapi._msix_startup_enabled() is False
+p = deskwidgets.winapi.icon_path()
+assert os.path.isfile(p), p
+try:
+    1 / 0
+except ZeroDivisionError as exc:
+    traceback.format_exc()
+    deskwidgets.log.error_kind(exc)
+urllib.parse.urlsplit("https://b\\u00fccher.example/x").hostname
+for cp in ("cp1250", "cp1251", "cp1252", "cp1253", "cp1254", "cp1255", "cp1256", "cp1257",
+           "cp1258", "cp874", "cp932", "cp936", "cp949", "cp950", "mbcs", "oem"):
+    codecs.lookup(cp)
+hashlib.sha256(b"x").hexdigest()
+json.loads(json.dumps({"a": 1}))
+email.utils.parsedate_to_datetime("Mon, 30 Nov 2026 10:00:00 GMT")
+assert "platform" not in sys.modules, "pymsalruntime platform patch missing"
+if CHECK_PYC:
+    stale = [n for n, m in list(sys.modules.items())
+             if getattr(m, "__cached__", None) and not os.path.exists(m.__cached__)]
+    assert not stale, f"compiled at launch (no shipped .pyc): {stale}"
+open(MARKER, "w", encoding="utf-8").write(f"SMOKE_OK {len(sys.modules)}")
+"""
+
+
+def _isolated_env():
+    return {
         "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
         "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
         "LOCALAPPDATA": os.environ.get("LOCALAPPDATA", ""),
@@ -161,31 +245,54 @@ def smoke_test():
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONHOME": r"C:\NonExistentPythonHome",
     }
-    code = (
-        "import os, tkinter, pymsalruntime, deskwidgets.app, deskwidgets.winapi; "
-        "r = tkinter.Tk(); r.withdraw(); r.destroy(); "
-        "assert deskwidgets.winapi._msix_startup_enabled() is False; "
-        "p = deskwidgets.winapi.icon_path(); "
-        "assert os.path.isfile(p), p; "
-        "print('SMOKE_OK', p)"
-    )
-    # Run from System32 with -B -I and hostile PYTHONHOME to mimic MSIX launch
-    result = subprocess.run(
-        [str(staged_python), "-B", "-I", "-c", code],
-        cwd=r"C:\Windows\System32",
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Staged smoke test failed:\n{result.stdout}\n{result.stderr}")
-    print(result.stdout.strip())
-    # Remove console python.exe and any stray bytecode before packing
-    if staged_python.exists():
-        staged_python.unlink()
+
+
+def smoke_test(exe_name, check_pyc):
+    """Run the staged runtime from System32 with -B -I and a hostile PYTHONHOME, as MSIX does."""
+    import tempfile
+
+    staged = STAGE_DIR / "python" / exe_name
+    with tempfile.TemporaryDirectory() as tmp:
+        marker = Path(tmp) / "smoke.txt"
+        code = f"CHECK_PYC = {bool(check_pyc)}\nMARKER = {str(marker)!r}\n" + _SMOKE_CODE
+        result = subprocess.run(
+            [str(staged), "-B", "-I", "-c", code],
+            cwd=r"C:\Windows\System32",
+            env=_isolated_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        ok = result.returncode == 0 and marker.is_file()
+        if not ok:
+            raise RuntimeError(
+                f"Staged smoke test failed ({exe_name}, check_pyc={check_pyc}, "
+                f"exit {result.returncode}):\n{result.stdout}\n{result.stderr}"
+            )
+        print(exe_name, marker.read_text(encoding="utf-8"))
+
+
+def compile_bytecode():
+    """Ship .pyc files so launches do not recompile every module.
+
+    MSIX install rewrites file timestamps and WindowsApps is read-only, so timestamp .pyc
+    files would never match and could never be rewritten. Unchecked-hash .pyc files are
+    safe because each package version installs its own immutable copy.
+    """
     for cache_dir in list(STAGE_DIR.rglob("__pycache__")):
-        shutil.rmtree(cache_dir, ignore_errors=True)
+        shutil.rmtree(cache_dir)
+    for sub in (STAGE_DIR / "python" / "Lib", STAGE_DIR / "app"):
+        ok = compileall.compile_dir(
+            str(sub),
+            quiet=1,
+            workers=1,
+            optimize=0,
+            stripdir=str(STAGE_DIR),
+            invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        )
+        if not ok:
+            raise RuntimeError(f"compileall failed in {sub}")
 
 
 def pack(makeappx: str):
@@ -231,7 +338,12 @@ def main():
         print("Staging MSIX payload...")
         stage(site_src)
     print("Running isolated smoke test from System32...")
-    smoke_test()
+    smoke_test("python.exe", check_pyc=False)
+    print("Compiling bytecode...")
+    compile_bytecode()
+    smoke_test("python.exe", check_pyc=True)
+    smoke_test("pythonw.exe", check_pyc=True)  # the executable the package actually launches
+    (STAGE_DIR / "python" / "python.exe").unlink()
     makeappx = find_makeappx()
     if not makeappx:
         print("MakeAppx.exe not found yet; staging complete at", STAGE_DIR)
