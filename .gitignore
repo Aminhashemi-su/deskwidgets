@@ -11,6 +11,7 @@ tools/.sdk/
 *.appx
 *.cer
 *.pfx
+*.exe
 
 # Runtime files, in case one is copied into the repo
 google_client.json

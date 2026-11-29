@@ -42,7 +42,7 @@ _SKIP_STDLIB = frozenset({
     "_ios_support.py", "_osx_support.py", "_pydecimal.py", "_pyio.py", "antigravity.py",
     "bdb.py", "compileall.py", "cProfile.py", "decimal.py", "difflib.py", "doctest.py",
     "ftplib.py", "imaplib.py", "mailbox.py", "modulefinder.py", "pdb.py", "pickletools.py",
-    "poplib.py", "profile.py", "pstats.py", "py_compile.py", "pyclbr.py", "pydoc.py",
+    "poplib.py", "profile.py", "pstats.py", "py_compile.py", "pyclbr.py", "pydoc.py", "ssl.py",
     "smtplib.py", "tabnanny.py", "tarfile.py", "this.py", "timeit.py", "trace.py",
     "tracemalloc.py", "turtle.py", "webbrowser.py", "zipapp.py",
 })

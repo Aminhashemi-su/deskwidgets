@@ -195,7 +195,8 @@ class ParseTests(unittest.TestCase):
 class MenuTests(unittest.TestCase):
     def test_labels(self):
         self.assertEqual(menu_label("connect"), ("Connect Google Calendar\u2026", "normal"))
-        self.assertEqual(menu_label("connecting"), ("Connecting Google\u2026", "disabled"))
+        # While connecting, the item cancels the browser sign-in.
+        self.assertEqual(menu_label("connecting"), ("Cancel Google sign-in", "normal"))
         self.assertEqual(menu_label("reconnect"), ("Reconnect Google Calendar\u2026", "normal"))
         self.assertEqual(menu_label("disconnect"), ("Disconnect Google", "normal"))
         self.assertEqual(menu_label(None), (None, "disabled"))
@@ -346,7 +347,7 @@ class RaceTests(unittest.TestCase):
             [
                 (200, {"access_token": "stale-access", "expires_in": 3600}),
                 (200, {"access_token": "fresh-access", "expires_in": 3600}),
-                (200, {"items": [{"id": "g@gmail.com", "summary": "G"}]}),
+                (200, {"items": [{"id": "g@gmail.com", "summary": "G", "selected": True}]}),
                 (200, {"items": []}),
             ]
         )
@@ -410,13 +411,13 @@ class FetchTests(unittest.TestCase):
                     200,
                     {
                         "items": [
-                            {"id": shown, "summary": "Shown", "backgroundColor": "#9FE1E7"},
-                            {"id": hidden, "summary": "Hidden"},
+                            {"id": shown, "summary": "Shown", "backgroundColor": "#9FE1E7", "selected": True},
+                            {"id": hidden, "summary": "Hidden", "selected": True},
                         ],
                         "nextPageToken": "page-2",
                     },
                 ),
-                (200, {"items": [{"id": "more@gmail.com", "summary": "More"}]}),
+                (200, {"items": [{"id": "more@gmail.com", "summary": "More", "selected": True}]}),
                 (
                     200,
                     {
@@ -474,7 +475,7 @@ class FetchTests(unittest.TestCase):
         )
         self.assertNotIn(quote(hidden, safe=""), "".join(event_urls))
         listed = [kwargs for method, url, kwargs in session.calls if method == "GET" and url.endswith("calendarList")]
-        self.assertEqual(listed[0]["params"]["fields"], "items(id,summary,backgroundColor),nextPageToken")
+        self.assertEqual(listed[0]["params"]["fields"], "items(id,summary,backgroundColor,selected),nextPageToken")
         self.assertEqual(listed[1]["params"]["pageToken"], "page-2")
         event_params = [kwargs["params"] for method, url, kwargs in session.calls if "/events" in url][0]
         self.assertEqual(event_params["timeMin"], utc_stamp(start))
@@ -485,10 +486,16 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(event_params["maxResults"], "250")
         self.assertEqual(
             event_params["fields"],
-            "items(status,summary,start,end,location,htmlLink),nextPageToken",
+            "items(status,summary,start,end,location,htmlLink,eventType,"
+            "attendees(self,responseStatus)),nextPageToken",
         )
+        self.assertEqual(event_params["maxAttendees"], "1")
         self.assertNotIn("description", event_params["fields"])
-        self.assertNotIn("attendees", event_params["fields"])
+        # Only the user's own reply is read (to skip declined meetings): no other people's
+        # emails or names are ever requested.
+        self.assertNotIn("email", event_params["fields"])
+        self.assertNotIn("displayName", event_params["fields"])
+        self.assertNotIn("organizer", event_params["fields"])
         with open(path, "rb") as handle:
             raw = handle.read()
         self.assertNotIn(_ACCESS.encode("utf-8"), raw)

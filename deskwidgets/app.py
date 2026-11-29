@@ -70,6 +70,7 @@ class App:
         self._settle_after = None
         self._trim_after = None
         self._startup_retry_after = None
+        self._early_tasks_gen = None
         self._tray = None
         today = date.today()
         self._month = today.replace(day=1)
@@ -610,11 +611,6 @@ class App:
                             g, n, ld, b
                         )
                     )
-                try:
-                    google = self._google.fetch(start, end, hidden, reuse_list=True)
-                except Exception:
-                    log.record("google_error", 0)
-                    google = Fetch("error")
             tasks = None
             if do_tasks:
                 task_load, task_status, task_retry = self._task_pull(token)
@@ -626,6 +622,17 @@ class App:
                         log.record("auth")
                     return ("out",)
                 tasks = (task_load, task_status, task_retry)
+                if do_cal and self._google.refresh:
+                    # Google comes next and can be slow: show the tasks now, not after it.
+                    self._worker.post(
+                        lambda _v, _e, g=task_gen, found=tasks: self._show_early_tasks(g, found)
+                    )
+            if do_cal and self._google.refresh:
+                try:
+                    google = self._google.fetch(start, end, hidden, reuse_list=True)
+                except Exception:
+                    log.record("google_error", 0)
+                    google = Fetch("error")
             return ("in", name, cal, tasks, google)
 
         g_gen = self._g_gen
@@ -685,7 +692,7 @@ class App:
                 self._finish_calendar(
                     cal_gen, kind, loaded, clear, status, retry, google_for_timer, cal_bounds
                 )
-            if current_task and tasks is not None:
+            if current_task and tasks is not None and self._early_tasks_gen != task_gen:
                 task_load, status, retry = tasks
                 self._finish_tasks(task_gen, task_load, status, retry)
             if mode == "interactive":
@@ -984,6 +991,15 @@ class App:
             oldest = next(iter(cache))
             cache.pop(oldest, None)
 
+    def _show_early_tasks(self, gen, tasks):
+        """Tasks that arrived before Google finished. Only for a session already signed in;
+        a first sign-in waits for the whole load so the cards switch over together."""
+        if gen != self._task_gen or not self._signed_in or self._exiting:
+            return
+        self._early_tasks_gen = gen
+        task_load, status, retry = tasks
+        self._finish_tasks(gen, task_load, status, retry)
+
     def _show_partial_outlook(self, gen, name, loaded, bounds):
         """Render Outlook events immediately while Google calendars finish loading."""
         if self._exiting or gen != self._cal_gen:
@@ -1205,7 +1221,10 @@ class App:
         return self._google.menu_state(self._google_connecting)
 
     def _on_google_menu(self):
-        if self._exiting or self._google_connecting:
+        if self._exiting:
+            return
+        if self._google_connecting:
+            self._google.cancel_connect()  # the sign-in thread ends and _connect_done resets
             return
         if self._google.refresh:
             self._disconnect_google()

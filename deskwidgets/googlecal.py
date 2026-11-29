@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import secrets
+import select
 import socket
 import threading
 import time
@@ -34,12 +35,21 @@ _AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
 _TOKEN_URI = "https://oauth2.googleapis.com/token"
 _CLIENT_SUFFIX = ".apps.googleusercontent.com"
 _HOSTS = frozenset(("oauth2.googleapis.com", "www.googleapis.com"))
-_LIST_FIELDS = "items(id,summary,backgroundColor),nextPageToken"
-_EVENT_FIELDS = "items(status,summary,start,end,location,htmlLink),nextPageToken"
+_LIST_FIELDS = "items(id,summary,backgroundColor,selected),nextPageToken"
+_EVENT_FIELDS = (
+    "items(status,summary,start,end,location,htmlLink,eventType,"
+    "attendees(self,responseStatus)),nextPageToken"
+)
+# Not appointments: Workspace "working location" rows (Home/Office every day).
+_SKIP_EVENT_TYPES = frozenset(("workingLocation",))
+# Token errors that mean this sign-in can never work again: ask the user to reconnect.
+_SIGNED_OUT_ERRORS = frozenset(("invalid_grant", "invalid_client", "unauthorized_client"))
 _TIMEOUT = (5, 15)
 _LIST_TTL = 3600.0
 _CONNECT_TIMEOUT_SEC = 300.0
 _REQUEST_LIMIT = 16 * 1024
+_CONN_TIMEOUT_SEC = 3.0  # a browser sends its request at once; idle sockets are dropped
+_MAX_PENDING = 16
 # The Store build bundles the app's own installed-app client next to this module.
 _BUNDLED_CLIENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "google_client.json")
 
@@ -67,6 +77,7 @@ class GoogleCal:
         self.auth_lost = False
         self._calendars = None
         self._calendars_at = 0.0
+        self._connect_cancel = threading.Event()
 
     def clear_cache(self):
         """Drop the cached calendar list."""
@@ -81,7 +92,9 @@ class GoogleCal:
         the app runs, and this is asked on every calendar menu build and fetch.
         """
         if self._config is None:
-            found = load_client(self._client_file)
+            # The Store build always uses its own client; a file from a source run of the
+            # app on the same PC must not override it.
+            found = None if winapi.is_packaged() else load_client(self._client_file)
             if found is None and self._bundled_file:
                 found = load_client(self._bundled_file)
             self._config = found if found is not None else False
@@ -104,6 +117,8 @@ class GoogleCal:
             self._store_refresh(refresh)
             self._access = None
             self._access_until = 0.0
+            self._calendars = None
+            self._calendars_at = 0.0
 
     def clear(self):
         """Forget Google on this PC. The caller revokes the token separately."""
@@ -118,6 +133,8 @@ class GoogleCal:
         config = self.client()
         if config is None:
             return False
+
+        self._connect_cancel = threading.Event()
 
         def run():
             try:
@@ -176,6 +193,10 @@ class GoogleCal:
                 failed += 1
                 last_status = row_status
                 self._log_status(row_status)
+                if row_status == 0:
+                    # No HTTP response: Google is unreachable, so the other calendars would
+                    # each wait out their own timeouts on the shared worker. Stop here.
+                    return Fetch("error", status=0)
                 continue
             for row in rows:
                 event = parse_event(row, calendar)
@@ -185,6 +206,10 @@ class GoogleCal:
             return Fetch("error", status=last_status)
         events.sort(key=lambda event: event.sort_key())
         return Fetch("ok", CalendarLoad(calendars, events, ()))
+
+    def cancel_connect(self):
+        """Stop waiting for the browser (the user gave up or wants to start again)."""
+        self._connect_cancel.set()
 
     def _browser_sign_in(self, config):
         """Consent in the system browser; returns the refresh token or None. Off the Tk thread."""
@@ -199,7 +224,9 @@ class GoogleCal:
             redirect = "http://127.0.0.1:{0}/".format(listener.getsockname()[1])
             url = sign_in_url(client_id, redirect, state, _code_challenge(verifier))
             _open_browser(url)
-            code = _wait_for_code(listener, state, time.monotonic() + _CONNECT_TIMEOUT_SEC)
+            code = _wait_for_code(
+                listener, state, time.monotonic() + _CONNECT_TIMEOUT_SEC, self._connect_cancel
+            )
         finally:
             listener.close()
         if not code:
@@ -289,7 +316,7 @@ class GoogleCal:
             log.record(self._transport or "google_net", 0)
             return self._fail(0)
         if response.status_code != 200:
-            if _oauth_error(response) == "invalid_grant":
+            if _oauth_error(response) in _SIGNED_OUT_ERRORS:
                 log.record("google_auth", response.status_code)
                 self._drop_saved()
                 self.auth_lost = True
@@ -344,6 +371,7 @@ class GoogleCal:
                 "singleEvents": "true",
                 "orderBy": "startTime",
                 "maxResults": "250",
+                "maxAttendees": "1",  # the user's own row is always included
                 "fields": _EVENT_FIELDS,
             },
             lambda row, _index: row,
@@ -500,7 +528,7 @@ def menu_label(state):
     if state == "connect":
         return "Connect Google Calendar\u2026", "normal"
     if state == "connecting":
-        return "Connecting Google\u2026", "disabled"
+        return "Cancel Google sign-in", "normal"
     if state == "reconnect":
         return "Reconnect Google Calendar\u2026", "normal"
     if state == "disconnect":
@@ -577,8 +605,14 @@ def calendar_wait(outlook_ok, google, fails, status, retry_after, normal):
 
 
 def parse_event(row, calendar):
-    """One Google event. Cancelled rows are dropped. The end of an all-day event is exclusive."""
+    """One Google event. The end of an all-day event is exclusive.
+
+    Cancelled rows, meetings the user declined, and working-location rows are dropped
+    (Outlook removes a declined meeting from the calendar; Google keeps it).
+    """
     if not isinstance(row, dict) or row.get("status") == "cancelled":
+        return None
+    if row.get("eventType") in _SKIP_EVENT_TYPES or _declined(row):
         return None
     subject = row.get("summary")
     if not isinstance(subject, str):
@@ -623,13 +657,26 @@ def parse_event(row, calendar):
     )
 
 
+def _declined(row):
+    attendees = row.get("attendees")
+    if not isinstance(attendees, list):
+        return False
+    return any(
+        isinstance(item, dict) and item.get("self") is True and item.get("responseStatus") == "declined"
+        for item in attendees
+    )
+
+
 def _useful(load):
     return load is not None and bool(load.calendars or load.events)
 
 
 def _calendar(row, index):
+    """A calendar the user shows in Google Calendar; unticked ones are left out, as there."""
     raw = row.get("id")
     if not isinstance(raw, str) or not raw or raw.startswith(PREFIX):
+        return None
+    if row.get("selected") is not True:
         return None
     name = row.get("summary")
     if not isinstance(name, str) or not name:
@@ -706,7 +753,7 @@ def _oauth_error(response):
     if not isinstance(payload, dict):
         return None
     error = payload.get("error")
-    if error == "invalid_grant":
+    if error in _SIGNED_OUT_ERRORS:
         return error
     return None
 
@@ -773,55 +820,86 @@ def _open_browser(url):
     os.startfile(url)
 
 
-def _wait_for_code(listener, state, deadline):
-    """The authorization code from Google's redirect, or None on error, refusal, or timeout.
+def _wait_for_code(listener, state, deadline, cancel=None):
+    """The authorization code from Google's redirect, or None on error, refusal, timeout or cancel.
 
-    Requests without our state (the browser's favicon fetch, a stray local request) get a
-    404 and are ignored; only the redirect carrying the exact state ends the wait.
+    Connections are served side by side with select(), each with its own short deadline, so
+    an idle or trickling local connection cannot hold up the real redirect. Requests without
+    our state (the browser's favicon fetch, a stray local request) get a 404 and are ignored;
+    only the redirect carrying the exact state ends the wait.
     """
-    while time.monotonic() < deadline:
-        try:
-            conn, _addr = listener.accept()
-        except socket.timeout:
-            continue
-        except OSError:
-            return None
-        with conn:
-            outcome = _handle_redirect(conn, state)
-        if outcome is not _IGNORED:
-            return outcome
-    return None
+    pending = {}
+    try:
+        while time.monotonic() < deadline and not (cancel is not None and cancel.is_set()):
+            now = time.monotonic()
+            for conn in [c for c, (_buf, until) in pending.items() if now >= until]:
+                pending.pop(conn)
+                conn.close()
+            try:
+                readable, _w, _x = select.select([listener, *pending], [], [], 0.5)
+            except OSError:
+                return None
+            for sock in readable:
+                if sock is listener:
+                    try:
+                        conn, _addr = listener.accept()
+                    except OSError:
+                        continue
+                    if len(pending) >= _MAX_PENDING:
+                        conn.close()
+                        continue
+                    conn.setblocking(False)
+                    pending[conn] = [b"", now + _CONN_TIMEOUT_SEC]
+                    continue
+                try:
+                    chunk = sock.recv(4096)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    pending.pop(sock, None)
+                    sock.close()
+                    continue
+                entry = pending[sock]
+                entry[0] += chunk
+                if chunk and b"\r\n\r\n" not in entry[0] and len(entry[0]) < _REQUEST_LIMIT:
+                    continue
+                pending.pop(sock)
+                with sock:
+                    sock.settimeout(2.0)
+                    outcome = _answer(sock, entry[0], state)
+                if outcome is not _IGNORED:
+                    return outcome
+        return None
+    finally:
+        for conn in pending:
+            conn.close()
 
 
 _IGNORED = object()
 
 
-def _handle_redirect(conn, state):
+def _answer(conn, data, state):
+    """Reply to one complete request. Malformed input is refused, never raised."""
     try:
-        conn.settimeout(5.0)
-        data = b""
-        while b"\r\n\r\n" not in data and len(data) < _REQUEST_LIMIT:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-    except OSError:
-        return _IGNORED
-    line = data.split(b"\r\n", 1)[0].decode("latin-1", "replace")
-    parts = line.split(" ")
-    if len(parts) < 2 or parts[0] != "GET":
+        line = data.split(b"\r\n", 1)[0].decode("latin-1")
+        parts = line.split(" ")
+        if len(parts) < 2 or parts[0] != "GET":
+            _reply(conn, 400, "")
+            return _IGNORED
+        query = parse_qs(urlsplit(parts[1]).query)
+        sent_state = (query.get("state") or [""])[0]
+        code = (query.get("code") or [None])[0]
+    except (ValueError, TypeError, UnicodeError):
         _reply(conn, 400, "")
         return _IGNORED
-    query = parse_qs(urlsplit(parts[1]).query)
-    sent_state = (query.get("state") or [""])[0]
-    if not sent_state or not hmac.compare_digest(sent_state, state):
+    if not sent_state or not sent_state.isascii() or not hmac.compare_digest(sent_state, state):
         _reply(conn, 404, "")
         return _IGNORED
-    code = (query.get("code") or [None])[0]
     if code:
+        # The code still has to be exchanged, so do not promise success here.
         _reply(conn, 200, _PAGE.format(
-            title="Google Calendar connected",
-            text="You can close this tab. Your Google calendars will appear on the card.",
+            title="Almost done",
+            text="You can close this tab and go back to Desk Lite Widgets.",
         ))
         return code
     _reply(conn, 200, _PAGE.format(

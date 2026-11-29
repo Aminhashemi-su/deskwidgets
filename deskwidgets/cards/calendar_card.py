@@ -1057,9 +1057,9 @@ class CalendarCard(Card):
             )
 
     def _on_google_menu(self):
-        if self._google_state == "connecting" or self._on_google is None:
+        if self._on_google is None:
             return
-        self._on_google()
+        self._on_google()  # while connecting, the app treats this as "cancel"
 
     def _toggle_weeks(self):
         self._week_numbers = bool(self._week_var.get())

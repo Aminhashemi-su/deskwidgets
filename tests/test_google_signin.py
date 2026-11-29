@@ -92,6 +92,35 @@ class ListenerTests(unittest.TestCase):
         thread.join(5)
         self.assertEqual(box, [None])
 
+    def test_malformed_requests_are_refused_without_ending_the_wait(self):
+        port, thread, box = self._wait_in_thread("good")
+        self.assertEqual(_get(port, "/?state=%C3%A9"), "HTTP/1.1 404 Not Found")  # non-ASCII state
+        self.assertEqual(_get(port, "//[x/?state=a"), "HTTP/1.1 400 Bad Request")  # bad URL
+        self.assertEqual(_get(port, "/?state=good&code=c"), "HTTP/1.1 200 OK")
+        thread.join(5)
+        self.assertEqual(box, ["c"])
+
+    def test_idle_and_trickling_connections_do_not_delay_the_redirect(self):
+        port, thread, box = self._wait_in_thread("good")
+        idle = [socket.create_connection(("127.0.0.1", port)) for _ in range(3)]
+        trickle = socket.create_connection(("127.0.0.1", port))
+        trickle.sendall(b"G")
+        self.addCleanup(lambda: [s.close() for s in idle + [trickle]])
+        started = time.monotonic()
+        self.assertEqual(_get(port, "/?state=good&code=c"), "HTTP/1.1 200 OK")
+        thread.join(5)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(box, ["c"])
+
+    def test_cancel_ends_the_wait(self):
+        listener = googlecal._listen()
+        self.addCleanup(listener.close)
+        cancel = threading.Event()
+        threading.Timer(0.3, cancel.set).start()
+        started = time.monotonic()
+        self.assertIsNone(googlecal._wait_for_code(listener, "s", time.monotonic() + 30, cancel))
+        self.assertLess(time.monotonic() - started, 3.0)
+
     def test_times_out(self):
         listener = googlecal._listen()
         try:
@@ -176,3 +205,43 @@ class ClientSourceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EventFilterTests(unittest.TestCase):
+    def test_unticked_calendars_declined_meetings_and_working_location_are_left_out(self):
+        from deskwidgets.model import CalendarInfo
+
+        self.assertIsNotNone(googlecal._calendar({"id": "a@x", "summary": "A", "selected": True}, 0))
+        self.assertIsNone(googlecal._calendar({"id": "h@x", "summary": "Holidays"}, 0))
+        self.assertIsNone(googlecal._calendar({"id": "h@x", "summary": "Holidays", "selected": False}, 0))
+        cal = CalendarInfo("google:a@x", "A", "#378add")
+        base = {"status": "confirmed", "summary": "Sync",
+                "start": {"dateTime": "2026-11-24T08:00:00Z"}, "end": {"dateTime": "2026-11-24T09:00:00Z"}}
+        self.assertIsNotNone(googlecal.parse_event(dict(base), cal))
+        accepted = dict(base, attendees=[{"self": True, "responseStatus": "accepted"}])
+        self.assertIsNotNone(googlecal.parse_event(accepted, cal))
+        declined = dict(base, attendees=[{"self": True, "responseStatus": "declined"}])
+        self.assertIsNone(googlecal.parse_event(declined, cal))
+        other_declined = dict(base, attendees=[{"email": "x@y", "responseStatus": "declined"}])
+        self.assertIsNotNone(googlecal.parse_event(other_declined, cal))
+        office = dict(base, eventType="workingLocation")
+        self.assertIsNone(googlecal.parse_event(office, cal))
+
+    def test_reconnect_drops_the_previous_accounts_calendar_list(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        google = GoogleCal(None, os.path.join(folder.name, "c.json"), os.path.join(folder.name, "t.bin"),
+                           bundled_file=None)
+        google._calendars = ("old",)
+        google._calendars_at = time.monotonic()
+        google.remember("new-refresh")
+        self.assertIsNone(google._calendars)
+
+    def test_a_deleted_or_rotated_client_asks_to_reconnect(self):
+        for error in ("invalid_grant", "invalid_client", "unauthorized_client"):
+            response = mock.Mock()
+            response.json = lambda e=error: {"error": e}
+            self.assertEqual(googlecal._oauth_error(response), error)
+        response = mock.Mock()
+        response.json = lambda: {"error": "temporarily_unavailable"}
+        self.assertIsNone(googlecal._oauth_error(response))

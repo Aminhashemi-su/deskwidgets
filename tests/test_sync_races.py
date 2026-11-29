@@ -263,3 +263,21 @@ class BrokerTimeoutTests(unittest.TestCase):
         app._calendar = type("C", (), {"hwnd": 0})()
         app._retry()  # calendar's Retry
         self.assertEqual(loads, [("startup", True)])
+
+
+class EarlyTasksTests(unittest.TestCase):
+    def test_tasks_shown_before_google_are_applied_once_and_not_on_first_sign_in(self):
+        app = object.__new__(App)
+        app._task_gen = 7
+        app._exiting = False
+        app._early_tasks_gen = None
+        finished = []
+        app._finish_tasks = lambda gen, load, status, retry: finished.append(gen)
+        app._signed_in = False
+        app._show_early_tasks(7, ("load", 200, None))
+        self.assertEqual(finished, [])  # first sign-in: wait for the whole load
+        app._signed_in = True
+        app._show_early_tasks(6, ("load", 200, None))
+        self.assertEqual(finished, [])  # stale generation
+        app._show_early_tasks(7, ("load", 200, None))
+        self.assertEqual((finished, app._early_tasks_gen), ([7], 7))
