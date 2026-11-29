@@ -242,6 +242,32 @@ class CardWindowTests(unittest.TestCase):
         self.assertEqual(todo._task("t1").title, "Renamed task")
         self._assert_tool_window(todo.hwnd)
 
+    def test_move_survives_a_z_order_change_before_tk_goes_idle(self):
+        """Regression: stacked To Do stayed under the grown calendar on first launch."""
+        card = Card(
+            self.root,
+            (200, 120),
+            (40, 40),
+            on_exit=lambda: None,
+            scale=1.0,
+            layer=0,
+            title="DeskWidgets To Do",
+            shown=True,
+        )
+        self.root.update()
+        card.move_to(40, 300)
+        winapi.lift_cards([card.hwnd])  # launch lifts cards topmost before Tk goes idle
+        self.root.update()
+        rect = wintypes.RECT()
+        user32.GetWindowRect(ctypes.c_void_p(card.hwnd), ctypes.byref(rect))
+        self.assertEqual((rect.left, rect.top), (40, 300))
+        card.nudge(10, 20)
+        winapi.restack_desktop()  # while lifted, this re-applies HWND_TOPMOST
+        self.root.update()
+        user32.GetWindowRect(ctypes.c_void_p(card.hwnd), ctypes.byref(rect))
+        self.assertEqual((rect.left, rect.top), (50, 320))
+        winapi.settle_cards()
+
 
 class DesktopZOrderTests(unittest.TestCase):
     def tearDown(self):

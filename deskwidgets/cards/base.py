@@ -537,10 +537,14 @@ class Card(tk.Toplevel):
 
     def nudge(self, dx, dy):
         if dx or dy:
-            self.geometry(f"+{self.winfo_x() + int(dx)}+{self.winfo_y() + int(dy)}")
+            self.move_to(self.winfo_x() + int(dx), self.winfo_y() + int(dy))
 
     def move_to(self, x, y):
+        # Tk applies geometry changes at idle time. A z-order SetWindowPos (restack_desktop,
+        # lift_cards) before then makes Windows report the old position back to Tk, which
+        # drops the pending move, so the stacked To Do card stayed under the grown calendar.
         self.geometry(f"+{int(x)}+{int(y)}")
+        self.update_idletasks()
 
     def _enter(self, _event):
         self._over = True
