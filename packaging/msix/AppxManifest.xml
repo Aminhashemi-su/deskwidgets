@@ -10,7 +10,7 @@
   <Identity
     Name="Norvan.DeskLiteWidgetsCalendarToDoforOutlook"
     Publisher="CN=2C5DF327-6FDB-47FF-81EB-53A58EFCD1F3"
-    Version="1.0.3.0"
+    Version="1.0.4.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
