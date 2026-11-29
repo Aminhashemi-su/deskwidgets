@@ -270,11 +270,13 @@ class App:
     def _set_startup(self, enabled):
         enabled = bool(enabled)
         try:
-            winapi.set_starts_with_windows(enabled)
+            actual = bool(winapi.set_starts_with_windows(enabled))
         except OSError:
             return
         if self._tray is not None:
-            self._tray.startup = enabled
+            self._tray.startup = actual
+        for card in (self._calendar, self._todo):
+            card.refresh_menu()
 
     def _place_stacked_todo(self):
         gap = theme.px(theme.STACK_GAP, self.scale)
@@ -1174,7 +1176,11 @@ def main():
         root.iconbitmap(winapi.icon_path())
     except tk.TclError:
         pass
-    app = App(root, scale)
+    try:
+        app = App(root, scale)
+    except Exception as exc:
+        log.record(log.error_kind(exc))
+        raise
     holder["app"] = app
     winapi.watch_personalize(
         lambda: app._worker.post(lambda _value, _error: app.follow_windows_theme())

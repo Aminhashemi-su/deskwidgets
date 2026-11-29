@@ -1,8 +1,8 @@
 """Native Windows HTTPS client over signed winhttp.dll (Schannel TLS + OS root store).
 
 Avoids loading requests, urllib3, charset_normalizer, certifi, idna, and OpenSSL (~16 MB saved)
-while keeping strict TLS verification, OS certificate revocation, HTTP/2, automatic gzip
-decompression, Windows proxy support, and zero redirect/header/token leakage.
+while keeping strict TLS 1.2/1.3 verification via Windows Schannel and the OS root store, HTTP/2,
+automatic gzip decompression, Windows proxy support, and zero redirect/header/token leakage.
 """
 
 import ctypes

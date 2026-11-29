@@ -301,7 +301,7 @@ class TodoScrollTests(unittest.TestCase):
             )
             long_title = "Check a very long task title that definitely overflows the card pill width"
             long_task = Task("t1", long_title, None)
-            short_task = Task("t2", "Pmos", None)
+            short_task = Task("t2", "Milk", None)
             card.show_tasks([TaskList("L1", "Tasks", True)], [long_task, short_task], "L1")
 
             tip = card.tooltip_for("row", long_task)

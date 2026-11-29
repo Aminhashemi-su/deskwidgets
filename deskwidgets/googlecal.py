@@ -5,6 +5,7 @@ The access token stays in memory. Nothing here is logged except an error kind
 and an HTTP status. The OAuth library is imported only while connecting.
 """
 
+import importlib.util
 import json
 import os
 import sys
@@ -63,6 +64,8 @@ class GoogleCal:
     def client(self):
         """The checked client file, or None when Google is not set up."""
         if self._config is None:
+            if winapi.is_packaged() and importlib.util.find_spec("google_auth_oauthlib") is None:
+                return None
             self._config = load_client(self._client_file)
         return self._config
 
@@ -647,9 +650,12 @@ def _oauth_error(response):
 
 
 def _loopback(item):
-    if not isinstance(item, str):
+    if not isinstance(item, str) or not item:
         return False
-    return item.startswith("http://127.0.0.1") or item.startswith("http://localhost")
+    parsed = urlparse(item)
+    if parsed.username or parsed.password:
+        return False
+    return parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
 
 
 def _delete(file):

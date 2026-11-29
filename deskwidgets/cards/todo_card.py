@@ -216,6 +216,10 @@ class TodoCard(Card):
         if was_finished:
             self._pending_done.discard(temp_id)
         self._tasks = [task if item.id == temp_id else item for item in self._tasks]
+        if self._dragging is not None and self._dragging[0].id == temp_id:
+            self._dragging = (task, self._dragging[1])
+            if isinstance(self._payload, Task) and self._payload.id == temp_id:
+                self._payload = task
         if self._doomed is not None and self._doomed[0].id == temp_id:
             self._doomed = (task, self._doomed[1])
             self.redraw()

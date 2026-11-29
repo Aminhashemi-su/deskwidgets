@@ -35,7 +35,7 @@ SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
-APP_USER_MODEL_ID = "Amin.DeskWidgets"
+APP_USER_MODEL_ID = "Norvan.DeskWidgets"
 HWND_TOP = 0
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
@@ -59,7 +59,7 @@ INFINITE = 0xFFFFFFFF
 MUTEX_NAME = "Local\\DeskWidgets.Instance"
 EVENT_NAME = "Local\\DeskWidgets.Show"
 
-# Spike choice. "dwm" is a 1 px DwmExtendFrameIntoClientArea margin.
+# Shadow style: "dwm" is a 1 px DwmExtendFrameIntoClientArea margin.
 # "class" is CS_DROPSHADOW. "border" is a 1 px grey edge and no shadow.
 SHADOW = "dwm"
 
@@ -668,19 +668,24 @@ def starts_with_windows():
 
 
 def set_starts_with_windows(enabled):
-    """Start with Windows: MSIX StartupTask when packaged, HKCU Run when unpackaged."""
+    """Start with Windows: MSIX StartupTask when packaged, HKCU Run when unpackaged.
+
+    Returns the effective enabled state (in MSIX, Windows may deny enabling if the
+    user disabled startup in Settings/Task Manager).
+    """
+    enabled = bool(enabled)
     if is_packaged():
-        _set_msix_startup_enabled(bool(enabled))
-        return
+        return bool(_set_msix_startup_enabled(enabled))
     if enabled:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
             winreg.SetValueEx(key, _RUN_VALUE, 0, winreg.REG_SZ, app_command())
-        return
+        return True
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.DeleteValue(key, _RUN_VALUE)
     except OSError:
-        return
+        return False
+    return False
 
 
 class _GUID(ctypes.Structure):
@@ -702,6 +707,39 @@ _IID_STARTUP_TASK_STATICS = _guid(
 _IID_ASYNC_INFO = _guid(
     0x00000036, 0x0000, 0x0000, (0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
 )
+_combase_lock = threading.Lock()
+_combase_dll = None
+
+
+def _load_combase():
+    global _combase_dll
+    with _combase_lock:
+        if _combase_dll is not None:
+            return _combase_dll
+        try:
+            dll = ctypes.WinDLL("combase", use_last_error=True)
+        except OSError:
+            return None
+        dll.RoInitialize.argtypes = [ctypes.c_int]
+        dll.RoInitialize.restype = ctypes.c_long
+        dll.RoUninitialize.argtypes = []
+        dll.RoUninitialize.restype = None
+        dll.WindowsCreateString.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        dll.WindowsCreateString.restype = ctypes.c_long
+        dll.WindowsDeleteString.argtypes = [ctypes.c_void_p]
+        dll.WindowsDeleteString.restype = ctypes.c_long
+        dll.RoGetActivationFactory.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        dll.RoGetActivationFactory.restype = ctypes.c_long
+        _combase_dll = dll
+        return dll
 
 
 def _com_vcall(ptr, index, restype, *argtypes_and_vals):
@@ -731,6 +769,7 @@ def _winrt_wait_op(op_ptr, result_ctype, timeout_sec=3.0):
     )
     if hr < 0 or not async_info.value:
         return None
+    completed = False
     try:
         deadline = time.monotonic() + timeout_sec
         status = ctypes.c_int32(0)
@@ -744,41 +783,38 @@ def _winrt_wait_op(op_ptr, result_ctype, timeout_sec=3.0):
             if hr < 0:
                 return None
             if status.value == 1:  # AsyncStatus.Completed
+                completed = True
                 break
             if status.value in (2, 3) or time.monotonic() >= deadline:
                 return None
             time.sleep(0.01)
+        out = result_ctype()
+        hr = _com_vcall(
+            op_ptr,
+            8,
+            ctypes.c_long,
+            (ctypes.POINTER(result_ctype), ctypes.byref(out)),
+        )
+        return out.value if hr >= 0 else None
     finally:
+        if completed:
+            try:
+                _com_vcall(async_info.value, 10, ctypes.c_long)  # IAsyncInfo::Close
+            except Exception:
+                pass
         _com_release(async_info.value)
-    out = result_ctype()
-    hr = _com_vcall(
-        op_ptr,
-        8,
-        ctypes.c_long,
-        (ctypes.POINTER(result_ctype), ctypes.byref(out)),
-    )
-    return out.value if hr >= 0 else None
 
 
-def _with_msix_startup_task(action):
-    """Run `action(task_ptr)` against Windows.ApplicationModel.StartupTask."""
-    try:
-        combase = ctypes.WinDLL("combase", use_last_error=True)
-    except OSError:
+def _with_msix_startup_task_mta(action):
+    """Execute `action(task_ptr)` inside an MTA apartment against StartupTask."""
+    combase = _load_combase()
+    if combase is None:
         return None
-    combase.RoInitialize.argtypes = [wintypes.INT]
-    combase.RoInitialize.restype = ctypes.c_long
-    combase.RoUninitialize.argtypes = []
-    combase.RoUninitialize.restype = None
-    combase.WindowsCreateString.argtypes = [wintypes.LPCWSTR, wintypes.UINT32, ctypes.POINTER(ctypes.c_void_p)]
-    combase.WindowsCreateString.restype = ctypes.c_long
-    combase.WindowsDeleteString.argtypes = [ctypes.c_void_p]
-    combase.WindowsDeleteString.restype = ctypes.c_long
-    combase.RoGetActivationFactory.argtypes = [ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
-    combase.RoGetActivationFactory.restype = ctypes.c_long
-
     init_hr = combase.RoInitialize(1)  # RO_INIT_MULTITHREADED
     should_uninit = init_hr in (0, 1)
+    # 0x80010106 == RPC_E_CHANGED_MODE (already initialized); fail closed on other errors.
+    if init_hr < 0 and (init_hr & 0xFFFFFFFF) != 0x80010106:
+        return None
     class_hs = ctypes.c_void_p()
     task_hs = ctypes.c_void_p()
     statics = ctypes.c_void_p()
@@ -821,6 +857,19 @@ def _with_msix_startup_task(action):
             combase.RoUninitialize()
 
 
+def _with_msix_startup_task(action):
+    """Run WinRT StartupTask call on a short-lived MTA thread so Tk's STA never blocks."""
+    box = [None]
+
+    def runner():
+        box[0] = _with_msix_startup_task_mta(action)
+
+    thread = threading.Thread(target=runner, name="desk-startup-task", daemon=True)
+    thread.start()
+    thread.join(timeout=4.0)
+    return box[0]
+
+
 def _msix_startup_enabled():
     def read_state(task_ptr):
         state = ctypes.c_int32(0)
@@ -840,7 +889,7 @@ def _set_msix_startup_enabled(enabled):
     def apply_state(task_ptr):
         if not enabled:
             _com_vcall(task_ptr, 7, ctypes.c_long)  # IStartupTask::Disable
-            return True
+            return False
         op = ctypes.c_void_p()
         hr = _com_vcall(
             task_ptr,
@@ -856,7 +905,8 @@ def _set_msix_startup_enabled(enabled):
         finally:
             _com_release(op.value)
 
-    _with_msix_startup_task(apply_state)
+    result = _with_msix_startup_task(apply_state)
+    return bool(result) if result is not None else _msix_startup_enabled()
 
 
 def _cancel_rechecks():

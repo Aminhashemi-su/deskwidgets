@@ -10,7 +10,7 @@
   <Identity
     Name="Norvan.DeskLiteWidgetsCalendarToDoforOutlook"
     Publisher="CN=2C5DF327-6FDB-47FF-81EB-53A58EFCD1F3"
-    Version="1.0.0.0"
+    Version="1.0.1.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -34,7 +34,7 @@
     <Application
       Id="App"
       Executable="python\pythonw.exe"
-      uap10:Parameters="-m deskwidgets"
+      uap10:Parameters="-I -m deskwidgets"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="Desk Lite Widgets – Calendar &amp; To Do for Outlook"
@@ -50,7 +50,7 @@
         <desktop:Extension
           Category="windows.startupTask"
           Executable="python\pythonw.exe"
-          uap10:Parameters="-m deskwidgets"
+          uap10:Parameters="-I -m deskwidgets"
           EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask
             TaskId="DeskLiteWidgetsStartup"

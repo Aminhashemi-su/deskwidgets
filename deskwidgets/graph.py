@@ -188,8 +188,8 @@ class Graph:
         return TaskLoad(lists, chosen.id, tuple(tasks)), 200
 
     def _fetch_lists(self, token):
-        # This account rejects $select on the lists endpoint (400), even for
-        # id and displayName. The full row already has the three fields we use.
+        # Personal Microsoft accounts reject $select on the lists endpoint (400),
+        # even for id and displayName. The full row already has the fields we use.
         rows, status = self._values(
             token,
             "https://graph.microsoft.com/v1.0/me/todo/lists",
@@ -206,8 +206,8 @@ class Graph:
         url = "https://graph.microsoft.com/v1.0/me/todo/lists/{0}/tasks".format(
             quote(list_id, safe="")
         )
-        # $select on this endpoint is rejected (400) for this account. The full
-        # task row already includes id, title, status, and dueDateTime.
+        # $select on this endpoint is rejected (400) for personal Microsoft accounts.
+        # The full task row already includes id, title, status, and dueDateTime.
         base = {"$top": "100"}
         if self._task_filter != "client":
             rows, status = self._values(token, url, {**base, "$filter": "status ne 'completed'"})

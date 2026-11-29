@@ -27,7 +27,6 @@ _SKIP_STDLIB = frozenset({
     "pydoc_data",
     "site-packages",
     "test",
-    "tkinter\\test",
     "turtledemo",
     "venv",
 })
@@ -159,17 +158,20 @@ def smoke_test():
         "TEMP": os.environ.get("TEMP", ""),
         "TMP": os.environ.get("TMP", ""),
         "PATH": os.environ.get("SYSTEMROOT", r"C:\Windows") + r"\System32",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHOME": r"C:\NonExistentPythonHome",
     }
     code = (
         "import os, tkinter, pymsalruntime, deskwidgets.app, deskwidgets.winapi; "
         "r = tkinter.Tk(); r.withdraw(); r.destroy(); "
+        "assert deskwidgets.winapi._msix_startup_enabled() is False; "
         "p = deskwidgets.winapi.icon_path(); "
         "assert os.path.isfile(p), p; "
         "print('SMOKE_OK', p)"
     )
-    # Run from System32 to mimic MSIX Start Menu / StartupTask launch CWD
+    # Run from System32 with -B -I and hostile PYTHONHOME to mimic MSIX launch
     result = subprocess.run(
-        [str(staged_python), "-c", code],
+        [str(staged_python), "-B", "-I", "-c", code],
         cwd=r"C:\Windows\System32",
         env=env,
         capture_output=True,
@@ -179,6 +181,11 @@ def smoke_test():
     if result.returncode != 0:
         raise RuntimeError(f"Staged smoke test failed:\n{result.stdout}\n{result.stderr}")
     print(result.stdout.strip())
+    # Remove console python.exe and any stray bytecode before packing
+    if staged_python.exists():
+        staged_python.unlink()
+    for cache_dir in list(STAGE_DIR.rglob("__pycache__")):
+        shutil.rmtree(cache_dir, ignore_errors=True)
 
 
 def pack(makeappx: str):
@@ -195,7 +202,7 @@ def pack(makeappx: str):
 
 def main():
     site_src = Path(sys.prefix) / "Lib" / "site-packages"
-    if not any(p.name.lower().startswith("pymsalruntime") for p in site_src.iterdir()):
+    if not site_src.is_dir() or not any(p.name.lower().startswith("pymsalruntime") for p in site_src.iterdir()):
         raise RuntimeError(f"Run this script with a Python venv containing pymsalruntime (checked {site_src})")
     print("Staging MSIX payload...")
     stage(site_src)

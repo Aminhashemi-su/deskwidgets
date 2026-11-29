@@ -58,7 +58,6 @@ class Card(tk.Toplevel):
         self._over = False
         self._pressing = False
         self._moved = False
-        self._item_dragging = False
         self._action = None
         self._payload = None
         self._origin = (0, 0)
@@ -554,9 +553,9 @@ class Card(tk.Toplevel):
         self._hot = None
         self._hot_payload = None
         self._hot_key = (None, None)
-        self._set_cursor("")
         if self._pressing:
             return
+        self._set_cursor("")
         if was:
             self.redraw()
         else:
@@ -670,7 +669,7 @@ class Card(tk.Toplevel):
         if moved:
             # Small hand drift shouldn't cancel a click if release stays on the same target.
             end_action, end_payload = self.hit_test(event.x, event.y)
-            if end_action != action or end_payload is not payload:
+            if end_action != action or end_payload != payload:
                 return
         if action == "pin":
             self.toggle_pin()

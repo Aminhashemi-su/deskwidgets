@@ -71,7 +71,13 @@ class StartupCommandTests(unittest.TestCase):
             with mock.patch.object(winapi, "_msix_startup_enabled", return_value=True) as read_fn:
                 self.assertTrue(winapi.starts_with_windows())
                 read_fn.assert_called_once()
-            with mock.patch.object(winapi, "_set_msix_startup_enabled") as set_fn:
-                winapi.set_starts_with_windows(True)
-                winapi.set_starts_with_windows(False)
+            with mock.patch.object(winapi, "_set_msix_startup_enabled", side_effect=[True, False]) as set_fn:
+                self.assertTrue(winapi.set_starts_with_windows(True))
+                self.assertFalse(winapi.set_starts_with_windows(False))
                 self.assertEqual(set_fn.call_args_list, [mock.call(True), mock.call(False)])
+
+    def test_msix_startup_helper_binds_combase_without_raising(self):
+        # Exercises real combase.dll bindings (RoInitialize, WindowsCreateString,
+        # RoGetActivationFactory) on a background MTA thread; unpackaged returns False.
+        self.assertFalse(winapi._msix_startup_enabled())
+        self.assertFalse(winapi._set_msix_startup_enabled(False))

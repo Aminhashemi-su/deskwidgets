@@ -1,6 +1,8 @@
 # DeskWidgets
 
-Desktop widgets for Windows 11: an Outlook calendar card and a Microsoft To Do card that sit on the desktop, like the widgets on macOS.
+Lightweight desktop widgets for Windows 11: an Outlook calendar card and a Microsoft To Do card that sit cleanly on your desktop.
+
+Published on the Microsoft Store by **Norvan** as **[Desk Lite Widgets – Calendar & To Do for Outlook](https://apps.microsoft.com/detail/9NBJ3HT2FZ6N)**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
@@ -11,27 +13,32 @@ Desktop widgets for Windows 11: an Outlook calendar card and a Microsoft To Do c
 
 ## What it does
 
-- **Calendar:** shows your Outlook calendars and, optionally, your Google calendars. There are two layouts: Up Next (today and the coming days) and Month. Each calendar has its own colour, and you can hide the ones you don't need.
-- **To Do:** shows one Microsoft To Do list. You can add, rename, complete and delete tasks, and mark them important.
-- **Fits into Windows:** follows the light or dark theme, stays on the desktop after Win+D, and runs from the tray with no taskbar button.
-- **Light:** under 20 MB of memory and no CPU use when idle.
+- **Calendar:** shows your personal Outlook calendars (and optional read-only Google calendars when running from source). Switch instantly between **Up Next** (today and upcoming days) and **Month** layouts, with colour-coded calendars, ISO week numbers, live `Now` indicator, and calendar filtering.
+- **To Do:** shows one Microsoft To Do list at a time. Add, rename, mark important, drag to reorder (or right-click to move/reset order), complete with a 2-second undo window, and delete with a 5-second undo bar.
+- **Fits into Windows 11:** follows the Windows light or dark theme automatically, offers optional translucent Glass mode, stays on the desktop after Win+D, supports Pin on top and one-click card stacking, and runs quietly from the system tray with no taskbar button.
+- **Light:** under 20 MB of private memory and 0% CPU while idle.
 
 ## Why Python
 
-My PC runs Windows Smart App Control, which blocks unsigned programs, including anything I compile myself. The signed `python.exe` running `.py` files is allowed. So the app is plain Python with `tkinter` and `ctypes`, and it doesn't need any certificates or changes to Windows security settings.
+The app is built in plain Python 3.14 with `tkinter`, `ctypes`, WinHTTP, and Microsoft's signed `pymsalruntime` broker runtime — no heavy browser engine, no custom compiled binaries, and full compatibility with Windows Smart App Control.
 
 ## Privacy
 
-- Outlook calendars are read-only. To Do needs write access so you can edit tasks.
-- Microsoft sign-in goes through the Windows account broker, and no Microsoft token is saved to disk.
-- Google access is read-only. The Google refresh token is encrypted for your Windows user (DPAPI).
-- Nothing is sent anywhere except Microsoft and Google. Event titles, task titles and email addresses are never written to disk.
+- Outlook calendars are read-only (`Calendars.Read`). To Do uses `Tasks.ReadWrite` so you can edit tasks.
+- Microsoft sign-in goes through the Windows Account Manager (WAM) broker; no Microsoft tokens are written to disk.
+- Optional Google Calendar access (from source) is strictly read-only (`calendar.readonly`), with the refresh token encrypted for your Windows user via DPAPI.
+- Nothing is sent anywhere except Microsoft (and Google when configured). Event titles, task titles, and Microsoft account details are never written to disk; `state.json` stores only window layout/preferences and calendar/task IDs.
 
 Full policy: [aminhashemi.com/deskwidgets/privacy](https://aminhashemi.com/deskwidgets/privacy)
 
-## Setup
+## Install from Microsoft Store
 
-You need Windows 11 and Python 3.14 (64-bit). The `pymsalruntime` package has no wheel for 3.15 yet.
+Get the Store-signed MSIX package (v1: Outlook Calendar + Microsoft To Do):
+**[Desk Lite Widgets – Calendar & To Do for Outlook](https://apps.microsoft.com/detail/9NBJ3HT2FZ6N)**
+
+## Run from source
+
+You need Windows 11 and Python 3.14 (64-bit) (`pymsalruntime` currently publishes Windows wheels up to `cp314`).
 
 ```powershell
 py -V:3.14 -m venv .venv
@@ -47,11 +54,22 @@ The app signs in with a personal Microsoft account. The client ID in `deskwidget
 3. Add the delegated Microsoft Graph permissions `Calendars.Read` and `Tasks.ReadWrite`.
 4. Put your client ID in `deskwidgets/config.py`.
 
-### Google Calendar (optional)
+### Google Calendar (optional, when running from source)
 
 1. In Google Cloud, create an OAuth client of type **Desktop app** with the `calendar.readonly` scope.
 2. Save its JSON file as `%LocalAppData%\DeskWidgets\google_client.json`.
 3. On the calendar card, open the **…** menu and choose **Connect Google Calendar**.
+
+## Building the MSIX package
+
+The Store MSIX manifest and asset/packaging scripts live under `packaging/msix/` and `tools/`. With `MakeAppx.exe` from the Windows SDK (or `Microsoft.Windows.SDK.BuildTools` unpacked under `tools/.sdk/`):
+
+```powershell
+.venv\Scripts\python.exe -m tools.make_msix_assets
+.venv\Scripts\python.exe -m tools.build_msix
+```
+
+This stages an isolated self-contained Python 3.14 + `tkinter` + `pymsalruntime` bundle, runs a clean-environment smoke test from `C:\Windows\System32`, strips temporary files/bytecode, and outputs `dist\DeskLiteWidgets-<version>-x64.msix`.
 
 ## Tests
 

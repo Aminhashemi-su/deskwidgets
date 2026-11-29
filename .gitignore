@@ -1,13 +1,16 @@
 .venv/
+venv/
 __pycache__/
+*.pyc
+*.pyo
 
-# Local notes and editor/agent folders
-CLAUDE.md
-AGENTS.md
-PLAN.md
-DESIGN.md
-.claude/
-.cursor/
+# Build & packaging outputs
+dist/
+tools/.sdk/
+*.msix
+*.appx
+*.cer
+*.pfx
 
 # Runtime files, in case one is copied into the repo
 google_client.json
@@ -17,5 +20,3 @@ google_token.bin
 state.json
 log.txt
 log.txt.*
-dist/
-tools/.sdk/
