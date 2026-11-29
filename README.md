@@ -13,10 +13,10 @@ Published on the Microsoft Store by **Norvan** as **[Desk Lite Widgets – Calen
 
 ## What it does
 
-- **Calendar:** shows your personal Outlook calendars (and optional read-only Google calendars when running from source). Switch instantly between **Up Next** (today and upcoming days) and **Month** layouts, with colour-coded calendars, ISO week numbers, live `Now` indicator, and calendar filtering.
+- **Calendar:** shows your personal Outlook calendars, plus optional read-only Google calendars. Switch instantly between **Up Next** (today and upcoming days) and **Month** layouts, with colour-coded calendars, ISO week numbers, live `Now` indicator, and calendar filtering.
 - **To Do:** shows one Microsoft To Do list at a time. Add, rename, mark important, drag to reorder (or right-click to move/reset order), complete with a 2-second undo window, and delete with a 5-second undo bar.
 - **Fits into Windows 11:** follows the Windows light or dark theme automatically, offers optional translucent Glass mode, stays on the desktop after Win+D, supports Pin on top and one-click card stacking, and runs quietly from the system tray with no taskbar button.
-- **Light:** under 20 MB of private memory and 0% CPU while idle.
+- **Light:** about 25 MB of private memory, cards on screen in well under a second, and 0% CPU while idle.
 
 ## Why Python
 
@@ -26,7 +26,7 @@ The app is built in plain Python 3.14 with `tkinter`, `ctypes`, WinHTTP, and Mic
 
 - Outlook calendars are read-only (`Calendars.Read`). To Do uses `Tasks.ReadWrite` so you can edit tasks.
 - Microsoft sign-in goes through the Windows Account Manager (WAM) broker; no Microsoft tokens are written to disk.
-- Optional Google Calendar access (from source) is strictly read-only (`calendar.readonly`), with the refresh token encrypted for your Windows user via DPAPI.
+- Optional Google Calendar access is strictly read-only (`calendar.readonly`). Sign-in uses your system browser with PKCE and a one-time loopback redirect on `127.0.0.1` (no OAuth libraries), and the refresh token is encrypted for your Windows user via DPAPI.
 - Nothing is sent anywhere except Microsoft (and Google when configured). Event titles, task titles, and Microsoft account details are never written to disk; `state.json` stores only window layout/preferences and calendar/task IDs.
 
 Full policy: [aminhashemi.com/deskwidgets/privacy](https://aminhashemi.com/deskwidgets/privacy)
@@ -54,11 +54,15 @@ The app signs in with a personal Microsoft account. The client ID in `deskwidget
 3. Add the delegated Microsoft Graph permissions `Calendars.Read` and `Tasks.ReadWrite`.
 4. Put your client ID in `deskwidgets/config.py`.
 
-### Google Calendar (optional, when running from source)
+### Google Calendar (optional)
+
+The Store build includes its own Google client, so users only choose **Connect Google Calendar** from the calendar card's **…** menu. To use your own client when running from source:
 
 1. In Google Cloud, create an OAuth client of type **Desktop app** with the `calendar.readonly` scope.
 2. Save its JSON file as `%LocalAppData%\DeskLiteWidgets\google_client.json`.
 3. On the calendar card, open the **…** menu and choose **Connect Google Calendar**.
+
+To bundle a client into an MSIX build, put the file at `packaging/google_client.json` (git-ignored) or point `DESKLITE_GOOGLE_CLIENT` at it. Without one, the build leaves Google out.
 
 ## Building the MSIX package
 

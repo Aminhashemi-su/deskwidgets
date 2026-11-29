@@ -2,17 +2,24 @@
 
 The refresh token is the only Google secret on disk, and it is DPAPI-encrypted.
 The access token stays in memory. Nothing here is logged except an error kind
-and an HTTP status. The OAuth library is imported only while connecting.
+and an HTTP status.
+
+Sign-in is the OAuth 2.0 installed-app flow done here directly (system browser,
+PKCE S256, a one-shot loopback listener on 127.0.0.1, a random state) instead of
+through google-auth-oauthlib, so the app needs no OAuth libraries or OpenSSL.
 """
 
-import importlib.util
+import base64
+import hashlib
+import hmac
 import json
 import os
-import sys
+import secrets
+import socket
 import threading
 import time
 from datetime import date, datetime, timedelta
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlsplit
 
 from deskwidgets import config, log, schedule, winapi, winhttp
 from deskwidgets.graph import CalendarLoad, place_label
@@ -31,6 +38,10 @@ _LIST_FIELDS = "items(id,summary,backgroundColor),nextPageToken"
 _EVENT_FIELDS = "items(status,summary,start,end,location,htmlLink),nextPageToken"
 _TIMEOUT = (5, 15)
 _LIST_TTL = 3600.0
+_CONNECT_TIMEOUT_SEC = 300.0
+_REQUEST_LIMIT = 16 * 1024
+# The Store build bundles the app's own installed-app client next to this module.
+_BUNDLED_CLIENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "google_client.json")
 
 
 class Fetch:
@@ -41,9 +52,10 @@ class Fetch:
 
 
 class GoogleCal:
-    def __init__(self, session, client_file=None, token_file=None):
+    def __init__(self, session, client_file=None, token_file=None, bundled_file=_BUNDLED_CLIENT):
         self._session = session
         self._client_file = client_file or client_path()
+        self._bundled_file = bundled_file
         self._token_file = token_file or token_path()
         self._config = None
         self.refresh = read_refresh(self._token_file)
@@ -62,12 +74,18 @@ class GoogleCal:
         self._calendars_at = 0.0
 
     def client(self):
-        """The checked client file, or None when Google is not set up."""
+        """The checked client, or None when Google is not set up.
+
+        A client file in the user's app-data folder wins (running from source), else the
+        client bundled with the app. A missing client is remembered: it cannot appear while
+        the app runs, and this is asked on every calendar menu build and fetch.
+        """
         if self._config is None:
-            if winapi.is_packaged() and not _google_library_present():
-                return None
-            self._config = load_client(self._client_file)
-        return self._config
+            found = load_client(self._client_file)
+            if found is None and self._bundled_file:
+                found = load_client(self._bundled_file)
+            self._config = found if found is not None else False
+        return self._config or None
 
     def menu_state(self, connecting=False):
         if self.client() is None:
@@ -102,7 +120,11 @@ class GoogleCal:
             return False
 
         def run():
-            token = _browser_refresh(config)
+            try:
+                token = self._browser_sign_in(config)
+            except Exception as exc:
+                log.record(log.error_kind(exc))
+                token = None
             post(lambda _value, _error, found=token: done(found))
 
         threading.Thread(target=run, name="desk-google", daemon=True).start()
@@ -163,6 +185,45 @@ class GoogleCal:
             return Fetch("error", status=last_status)
         events.sort(key=lambda event: event.sort_key())
         return Fetch("ok", CalendarLoad(calendars, events, ()))
+
+    def _browser_sign_in(self, config):
+        """Consent in the system browser; returns the refresh token or None. Off the Tk thread."""
+        installed = (config or {}).get("installed") or {}
+        client_id = installed.get("client_id")
+        if not isinstance(client_id, str) or not client_id:
+            return None
+        verifier = _code_verifier()
+        state = secrets.token_urlsafe(32)
+        listener = _listen()
+        try:
+            redirect = "http://127.0.0.1:{0}/".format(listener.getsockname()[1])
+            url = sign_in_url(client_id, redirect, state, _code_challenge(verifier))
+            _open_browser(url)
+            code = _wait_for_code(listener, state, time.monotonic() + _CONNECT_TIMEOUT_SEC)
+        finally:
+            listener.close()
+        if not code:
+            log.record("google_connect")
+            return None
+        form = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": client_id,
+            "redirect_uri": redirect,
+            "code_verifier": verifier,
+        }
+        secret = installed.get("client_secret")
+        if isinstance(secret, str) and secret:
+            form["client_secret"] = secret
+        response = self._request("POST", TOKEN_URL, None, None, form)
+        if response is None or response.status_code != 200:
+            log.record("google_connect", getattr(response, "status_code", 0))
+            return None
+        _access, _expires, refresh = _token_payload(response)
+        if not refresh:
+            log.record("google_connect")
+            return None
+        return refresh
 
     def revoke(self, token):
         """Best effort. A failure still leaves the token deleted locally."""
@@ -342,16 +403,6 @@ class GoogleCal:
             self._transport = "google_net"
             return None
 
-
-_google_library = None
-
-
-def _google_library_present():
-    """find_spec probes the disk; the answer cannot change while the app runs."""
-    global _google_library
-    if _google_library is None:
-        _google_library = importlib.util.find_spec("google_auth_oauthlib") is not None
-    return _google_library
 
 
 def folder():
@@ -680,46 +731,123 @@ def _delete(file):
         pass
 
 
-def _browser_refresh(config):
-    """The system browser and a loopback redirect. Runs off the Tk thread."""
-    try:
-        _quiet_for_browser()
-        import copy
-        from google_auth_oauthlib.flow import InstalledAppFlow
+def sign_in_url(client_id, redirect, state, challenge):
+    """Google's consent page for read-only calendar access, with PKCE and offline access."""
+    query = urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect,
+        "response_type": "code",
+        "scope": SCOPE,
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "access_type": "offline",
+        "prompt": "consent",
+    })
+    return _AUTH_URI + "?" + query
 
-        flow = InstalledAppFlow.from_client_config(
-            copy.deepcopy(config),
-            scopes=[SCOPE],
-            autogenerate_code_verifier=True,
-        )
-        creds = flow.run_local_server(
-            host="127.0.0.1",
-            port=0,
-            open_browser=True,
-            timeout_seconds=300,
-            authorization_prompt_message="",
-            access_type="offline",
-            prompt="consent",
-        )
-        token = getattr(creds, "refresh_token", None)
-        if isinstance(token, str) and token:
-            return token
-    except Exception:
-        log.record("google_connect")
-        return None
-    log.record("google_connect")
+
+def _code_verifier():
+    return secrets.token_urlsafe(64)  # 86 characters, within RFC 7636's 43..128
+
+
+def _code_challenge(verifier):
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _listen():
+    """A one-shot listener on 127.0.0.1 only, on a free port chosen by Windows."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        listener.settimeout(1.0)
+    except OSError:
+        listener.close()
+        raise
+    return listener
+
+
+def _open_browser(url):
+    os.startfile(url)
+
+
+def _wait_for_code(listener, state, deadline):
+    """The authorization code from Google's redirect, or None on error, refusal, or timeout.
+
+    Requests without our state (the browser's favicon fetch, a stray local request) get a
+    404 and are ignored; only the redirect carrying the exact state ends the wait.
+    """
+    while time.monotonic() < deadline:
+        try:
+            conn, _addr = listener.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            return None
+        with conn:
+            outcome = _handle_redirect(conn, state)
+        if outcome is not _IGNORED:
+            return outcome
     return None
 
 
-def _quiet_for_browser():
-    """pythonw has no console. The sign-in URL and the callback must not be printed."""
-    import logging
+_IGNORED = object()
 
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
-    for name in ("google_auth_oauthlib", "google.auth", "oauthlib", "requests_oauthlib"):
-        logger = logging.getLogger(name)
-        logger.addHandler(logging.NullHandler())
-        logger.propagate = False
+
+def _handle_redirect(conn, state):
+    try:
+        conn.settimeout(5.0)
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < _REQUEST_LIMIT:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return _IGNORED
+    line = data.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+    parts = line.split(" ")
+    if len(parts) < 2 or parts[0] != "GET":
+        _reply(conn, 400, "")
+        return _IGNORED
+    query = parse_qs(urlsplit(parts[1]).query)
+    sent_state = (query.get("state") or [""])[0]
+    if not sent_state or not hmac.compare_digest(sent_state, state):
+        _reply(conn, 404, "")
+        return _IGNORED
+    code = (query.get("code") or [None])[0]
+    if code:
+        _reply(conn, 200, _PAGE.format(
+            title="Google Calendar connected",
+            text="You can close this tab. Your Google calendars will appear on the card.",
+        ))
+        return code
+    _reply(conn, 200, _PAGE.format(
+        title="Google Calendar was not connected",
+        text="You can close this tab and try again from the calendar card's menu.",
+    ))
+    return None
+
+
+_PAGE = (
+    "<!doctype html><html><head><meta charset='utf-8'><title>Desk Lite Widgets</title>"
+    "<style>body{{font:16px 'Segoe UI',sans-serif;margin:15vh auto;max-width:28em;"
+    "text-align:center;color:#1c1c1e}}@media(prefers-color-scheme:dark){{body{{"
+    "background:#1c1c1e;color:#f2f2f7}}}}</style></head><body>"
+    "<h2>{title}</h2><p>{text}</p></body></html>"
+)
+
+
+def _reply(conn, status, body):
+    reason = {200: "OK", 400: "Bad Request", 404: "Not Found"}.get(status, "OK")
+    payload = body.encode("utf-8")
+    head = (
+        "HTTP/1.1 {0} {1}\r\nContent-Type: text/html; charset=utf-8\r\n"
+        "Content-Length: {2}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    ).format(status, reason, len(payload))
+    try:
+        conn.sendall(head.encode("ascii") + payload)
+    except OSError:
+        pass

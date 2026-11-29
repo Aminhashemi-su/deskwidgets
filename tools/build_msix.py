@@ -7,6 +7,7 @@ Microsoft Store signs the MSIX during certification.
 
 import compileall
 import glob
+import json
 import os
 import py_compile
 import shutil
@@ -196,12 +197,41 @@ def stage(site_packages_src: Path):
 
     # 4. Application code + tray icon under app/
     dst_app = STAGE_DIR / "app"
-    shutil.copytree(ROOT / "deskwidgets", dst_app / "deskwidgets", ignore=_ignore_pycache)
+    shutil.copytree(
+        ROOT / "deskwidgets",
+        dst_app / "deskwidgets",
+        ignore=lambda d, names: _ignore_pycache(d, names)
+        + [n for n in names if n in {"google_client.json", "google_token.bin"}],
+    )
     (dst_app / "assets").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "assets" / "tray.ico", dst_app / "assets" / "tray.ico")
+    _bundle_google_client(dst_app / "deskwidgets" / "google_client.json")
 
     # 5. Resolve `pythonw.exe -m deskwidgets` from any working directory (e.g. System32)
     (dst_site / "deskwidgets.pth").write_text("..\\..\\..\\app\n", encoding="utf-8")
+
+
+def _bundle_google_client(target: Path):
+    """Ship the app's Google installed-app client (enables "Connect Google Calendar").
+
+    The client file never lives in the public repo: it comes from DESKLITE_GOOGLE_CLIENT or
+    packaging/google_client.json (git-ignored). Google treats an installed app's client
+    secret as non-confidential, and the sign-in also uses PKCE. Only the checked fields
+    are written, never the rest of the downloaded file.
+    """
+    sys.path.insert(0, str(ROOT))
+    from deskwidgets.googlecal import load_client
+
+    source = os.environ.get("DESKLITE_GOOGLE_CLIENT") or str(ROOT / "packaging" / "google_client.json")
+    if not os.path.isfile(source):
+        print(f"WARNING: no Google client at {source}; building WITHOUT Google Calendar.")
+        return
+    client = load_client(source)
+    if client is None:
+        raise RuntimeError(f"{source} is not a Google 'Desktop app' OAuth client file")
+    target.write_text(json.dumps(client, indent=1), encoding="utf-8")
+    client_id = client["installed"]["client_id"]
+    print(f"Google Calendar: bundled client {client_id[:12]}... ({len(client_id)} chars)")
 
 
 _SMOKE_CODE = """
@@ -226,6 +256,9 @@ hashlib.sha256(b"x").hexdigest()
 json.loads(json.dumps({"a": 1}))
 email.utils.parsedate_to_datetime("Mon, 30 Nov 2026 10:00:00 GMT")
 assert "platform" not in sys.modules, "pymsalruntime platform patch missing"
+if os.path.isfile(deskwidgets.googlecal._BUNDLED_CLIENT):
+    assert deskwidgets.googlecal.GoogleCal(None).client() is not None, "bundled Google client unreadable"
+assert "google_auth_oauthlib" not in sys.modules and "ssl" not in sys.modules
 if CHECK_PYC:
     stale = [n for n, m in list(sys.modules.items())
              if getattr(m, "__cached__", None) and not os.path.exists(m.__cached__)]
