@@ -1,8 +1,22 @@
-# DeskWidgets
+<div align="center">
 
-Lightweight desktop widgets for Windows 11: an Outlook calendar card and a Microsoft To Do card that sit cleanly on your desktop.
+# Desk Lite Widgets
 
-Published on the Microsoft Store by **Norvan** as **[Desk Lite Widgets – Calendar & To Do for Outlook](https://apps.microsoft.com/detail/9NBJ3HT2FZ6N)**.
+**Your calendar and to-do list, right on your Windows desktop.**<br>
+The simple, phone-style widgets for Outlook, Google Calendar and Microsoft To Do that Windows never had.
+
+<a href="https://apps.microsoft.com/detail/9NBJ3HT2FZ6N?mode=direct">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg">
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get it from Microsoft" width="220">
+  </picture>
+</a>
+
+<sub>Light · Fast · Private &nbsp;—&nbsp; about 25 MB of memory, on screen in under a second, 0% CPU when idle</sub>
+
+</div>
+
+<br>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
@@ -33,8 +47,16 @@ Full policy: [aminhashemi.com/deskwidgets/privacy](https://aminhashemi.com/deskw
 
 ## Install from Microsoft Store
 
-Get the Store-signed MSIX package (v1: Outlook Calendar + Microsoft To Do):
-**[Desk Lite Widgets – Calendar & To Do for Outlook](https://apps.microsoft.com/detail/9NBJ3HT2FZ6N)**
+The easiest way to get it: one click, signed by Microsoft, and updated automatically.
+
+<a href="https://apps.microsoft.com/detail/9NBJ3HT2FZ6N?mode=direct">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg">
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get Desk Lite Widgets from Microsoft" width="180">
+  </picture>
+</a>
+
+Published by **Norvan** as [Desk Lite Widgets – Calendar & To Do for Outlook](https://apps.microsoft.com/detail/9NBJ3HT2FZ6N).
 
 ## Run from source
 
