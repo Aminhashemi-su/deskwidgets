@@ -175,14 +175,31 @@ def pill_colours(colour, hot=False):
     return mix(colour, CARD, tint), mix(colour, "#000000", 0.65), mix(colour, "#3A3A3C", 0.70)
 
 
+_fit_cache = {}
+_FIT_CACHE_MAX = 1024
+
+
 def fit_text(font, text, width):
-    """Cut a single line with an ellipsis so it stays within width."""
+    """Cut a single line with an ellipsis so it stays within width.
+
+    Results are cached per Tk font name: fonts are never reconfigured after creation, and
+    redraws (every hover change) would otherwise re-measure every long title.
+    """
+    key = (str(font), text, width)
+    hit = _fit_cache.get(key)
+    if hit is not None:
+        return hit
     if font.measure(text) <= width:
-        return text
-    trimmed = text
-    while trimmed and font.measure(trimmed + "\u2026") > width:
-        trimmed = trimmed[:-1]
-    return trimmed + "\u2026"
+        fitted = text
+    else:
+        trimmed = text
+        while trimmed and font.measure(trimmed + "\u2026") > width:
+            trimmed = trimmed[:-1]
+        fitted = trimmed + "\u2026"
+    if len(_fit_cache) >= _FIT_CACHE_MAX:
+        _fit_cache.clear()
+    _fit_cache[key] = fitted
+    return fitted
 
 
 class Fonts:

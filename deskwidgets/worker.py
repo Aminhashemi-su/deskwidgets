@@ -63,6 +63,13 @@ class Worker:
         if started:
             self._jobs.put(_STOP)
 
+    def join(self, timeout):
+        """Wait up to timeout seconds for jobs queued before shutdown() to finish."""
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
     def _run(self):
         winapi.set_thread_eco_qos()
         while True:
@@ -77,12 +84,26 @@ class Worker:
                 value = None
                 error = type(exc).__name__
                 log.record(log.error_kind(exc))
-            self._enqueue(done, value, error)
+            try:
+                self._enqueue(done, value, error)
+            except Exception as exc:
+                # Keep the worker alive: a lost result is better than every later job lost.
+                log.record(log.error_kind(exc))
 
     def _enqueue(self, done, value, error):
         with self._lock:
+            if self._stopped:
+                # Exiting: the Tk thread may be blocked in join(). Handing it a result would
+                # block this thread too and stop the remaining queued writes.
+                return
             self._queue.put((done, value, error))
             start = not self._draining
             self._draining = True
         if start:
-            self._schedule(0, self.drain)
+            try:
+                self._schedule(0, self.drain)
+            except Exception:
+                # Never leave _draining stuck True: later results would never be delivered.
+                with self._lock:
+                    self._draining = False
+                raise

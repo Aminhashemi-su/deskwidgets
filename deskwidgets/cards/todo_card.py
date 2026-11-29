@@ -64,6 +64,7 @@ class TodoCard(Card):
         self._fading = {}
         self._timers = {}
         self._pending_done = set()
+        self._deleted_local = set()  # temp ids deleted before Graph returned their real id
         self._doomed = None
         self._doom_timer = None
         self._dragging = None
@@ -159,6 +160,15 @@ class TodoCard(Card):
     def show_tasks(self, lists, tasks, list_id):
         next_lists = list(lists)
         next_tasks = list(tasks)
+        if self._doomed is not None:
+            # A refresh that lands during the 5 s undo window must not bring the task back.
+            gone = self._doomed[0].id
+            next_tasks = [task for task in next_tasks if task.id != gone]
+        if list_id == self._list_id:
+            # Tasks still being created are not on the server yet; keep showing them.
+            pending = [item for item in self._tasks if str(item.id).startswith("local-")]
+            if pending:
+                next_tasks = pending + next_tasks
         now = _now()
         due_sig = tuple((task.id, task_due_label(task, now)) for task in next_tasks)
         unchanged = (
@@ -208,7 +218,16 @@ class TodoCard(Card):
         return task.id
 
     def swapped(self, temp_id, task):
-        """Replace a local task with the saved one. Returns 'done' or 'drop' if that was already asked."""
+        """Replace a local task with the saved one.
+
+        Returns 'done' if it was completed meanwhile, 'drop' if it was deleted for good
+        before Graph answered, else None.
+        """
+        if temp_id in self._deleted_local:
+            self._deleted_local.discard(temp_id)
+            self._tasks = [item for item in self._tasks if item.id != temp_id]
+            self.redraw()
+            return "drop"
         was_fading = temp_id in self._fading
         was_finished = temp_id in self._pending_done
         if was_fading:
@@ -221,9 +240,11 @@ class TodoCard(Card):
             if isinstance(self._payload, Task) and self._payload.id == temp_id:
                 self._payload = task
         if self._doomed is not None and self._doomed[0].id == temp_id:
+            # Still in its undo window: keep it there under the real id. Undo restores it;
+            # otherwise _commit_delete sends one DELETE for the saved task.
             self._doomed = (task, self._doomed[1])
             self.redraw()
-            return "drop"
+            return None
         if self._order_dirty and not (was_fading or was_finished):
             self._emit_order()
         self.redraw()
@@ -244,6 +265,7 @@ class TodoCard(Card):
     def drop(self, task_id):
         self._cancel_fade(task_id)
         self._pending_done.discard(task_id)
+        self._deleted_local.discard(task_id)
         self._tasks = [item for item in self._tasks if item.id != task_id]
         if self._doomed is not None and self._doomed[0].id == task_id:
             self._clear_doom()
@@ -1069,7 +1091,8 @@ class TodoCard(Card):
             self._doom_timer = None
         task, index = self._doomed
         self._doomed = None
-        self._tasks.insert(min(index, len(self._tasks)), task)
+        if not any(item.id == task.id for item in self._tasks):
+            self._tasks.insert(min(index, len(self._tasks)), task)
         self.redraw()
 
     def _commit_delete(self):
@@ -1077,10 +1100,18 @@ class TodoCard(Card):
             return
         task, index = self._doomed
         self._doomed = None
+        if self._doom_timer is not None:
+            self.after_cancel(self._doom_timer)
         self._doom_timer = None
-        if not str(task.id).startswith("local-"):
+        if str(task.id).startswith("local-"):
+            self._deleted_local.add(task.id)
+        else:
             self._on_remove(task, index)
         self.redraw()
+
+    def commit_pending_delete(self):
+        """Send a delete still in its undo window now (before a list switch or exit)."""
+        self._commit_delete()
 
     def _wheel(self, event):
         self.hide_tooltip()
@@ -1350,6 +1381,7 @@ class TodoCard(Card):
         for task_id in list(self._timers):
             self._cancel_fade(task_id)
         self._pending_done.clear()
+        self._deleted_local.clear()
         self._clear_doom()
         self._tasks = []
 

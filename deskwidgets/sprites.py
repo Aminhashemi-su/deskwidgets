@@ -8,6 +8,9 @@ shape, blended onto a known card colour. Tk photos have no partial transparency.
 import tkinter as tk
 
 _cache = {}
+# Coverage depends only on shape and size, never on colour, so it is computed once per
+# geometry and reused for every colour and theme. Values are sub-sample hit counts 0..16.
+_hits = {}
 
 
 def circle(diameter, fill, bg, outline=None, width=0):
@@ -24,7 +27,7 @@ def circle(diameter, fill, bg, outline=None, width=0):
     key = ("circle", _theme_name(), diameter, fill, bg, outline, round(width, 3))
     image = _cache.get(key)
     if image is None:
-        image = _render(diameter, diameter, lambda x, y: _circle_pixel(x, y, diameter, fill, bg, outline, width))
+        image = _render_circle(diameter, fill, bg, outline, width)
         _cache[key] = image
     return image
 
@@ -145,49 +148,107 @@ def blend(amount, fill, bg):
     return tuple(int(round(bg_rgb[i] + (fill_rgb[i] - bg_rgb[i]) * amount)) for i in range(3))
 
 
-def _circle_pixel(x, y, diameter, fill, bg, outline, width):
-    if outline and width > 0:
+
+
+def _blend_table(fill, bg):
+    """Colour for each possible coverage h/16. Same blend() as a per-pixel call."""
+    return [_hex(*blend(hit / 16, fill, bg)) for hit in range(17)]
+
+
+def _disk_hits(diameter):
+    key = ("disk", diameter)
+    rows = _hits.get(key)
+    if rows is None:
+        rows = tuple(
+            bytes(round(disk_coverage(x, y, diameter) * 16) for x in range(diameter))
+            for y in range(diameter)
+        )
+        _hits[key] = rows
+    return rows
+
+
+def _ring_hits(diameter, width):
+    """Per pixel (fill hits, ring hits) for a ring: inside the inner edge, or on the ring."""
+    key = ("ring", diameter, round(width, 3))
+    rows = _hits.get(key)
+    if rows is None:
         outer = diameter / 2
         inner = max(0.0, outer - width)
-        fill_hit = 0
-        ring_hit = 0
-        for sx, sy in _samples(x, y):
-            dist = _dist(sx, sy, outer, outer)
-            if dist <= inner:
-                fill_hit += 1
-            elif dist <= outer:
-                ring_hit += 1
-        outside = 16 - fill_hit - ring_hit
+        built = []
+        for y in range(diameter):
+            row = []
+            for x in range(diameter):
+                fill_hit = 0
+                ring_hit = 0
+                for sx, sy in _samples(x, y):
+                    dist = _dist(sx, sy, outer, outer)
+                    if dist <= inner:
+                        fill_hit += 1
+                    elif dist <= outer:
+                        ring_hit += 1
+                row.append((fill_hit, ring_hit))
+            built.append(tuple(row))
+        rows = _hits[key] = tuple(built)
+    return rows
+
+
+def _corner_hits(radius):
+    key = ("corner", radius)
+    rows = _hits.get(key)
+    if rows is None:
+        diameter = radius * 2
+        rows = tuple(
+            bytes(round(round_coverage(x, y, diameter, diameter, radius) * 16) for x in range(radius))
+            for y in range(radius)
+        )
+        _hits[key] = rows
+    return rows
+
+
+def _photo(width, height, rows):
+    """One PhotoImage from rows of colour strings, in a single Tk call."""
+    image = tk.PhotoImage(width=width, height=height)
+    image.put(" ".join("{" + " ".join(row) + "}" for row in rows), to=(0, 0))
+    return image
+
+
+def _render_circle(diameter, fill, bg, outline, width):
+    if outline and width > 0:
         fr, fg, fb = _rgb(fill)
         rr, rg, rb = _rgb(outline)
         br, bgg, bb = _rgb(bg)
-        def channel(fill_c, ring_c, bg_c):
-            return int(round((fill_c * fill_hit + ring_c * ring_hit + bg_c * outside) / 16))
-        return channel(fr, rr, br), channel(fg, rg, bgg), channel(fb, rb, bb)
-    return blend(disk_coverage(x, y, diameter), fill, bg)
+        colours = {}
+
+        def colour(hits):
+            value = colours.get(hits)
+            if value is None:
+                fill_hit, ring_hit = hits
+                outside = 16 - fill_hit - ring_hit
+
+                def channel(fill_c, ring_c, bg_c):
+                    return int(round((fill_c * fill_hit + ring_c * ring_hit + bg_c * outside) / 16))
+
+                value = colours[hits] = _hex(channel(fr, rr, br), channel(fg, rg, bgg), channel(fb, rb, bb))
+            return value
+
+        rows = [[colour(hits) for hits in row] for row in _ring_hits(diameter, width)]
+    else:
+        table = _blend_table(fill, bg)
+        rows = [[table[hit] for hit in row] for row in _disk_hits(diameter)]
+    return _photo(diameter, diameter, rows)
 
 
 def _render_corners(radius, fill, bg):
     """Compute one r x r top-left quadrant and mirror it into all four corners."""
-    diameter = radius * 2
-    rows = [
-        [_hex(*blend(round_coverage(x, y, diameter, diameter, radius), fill, bg)) for x in range(radius)]
-        for y in range(radius)
-    ]
-    tl = tk.PhotoImage(width=radius, height=radius)
-    tr = tk.PhotoImage(width=radius, height=radius)
-    bl = tk.PhotoImage(width=radius, height=radius)
-    br = tk.PhotoImage(width=radius, height=radius)
-    for y, left in enumerate(rows):
-        rev = list(reversed(left))
-        top_left = "{" + " ".join(left) + "}"
-        top_right = "{" + " ".join(rev) + "}"
-        bottom = radius - 1 - y
-        tl.put(top_left, to=(0, y))
-        tr.put(top_right, to=(0, y))
-        bl.put(top_left, to=(0, bottom))
-        br.put(top_right, to=(0, bottom))
-    return tl, tr, bl, br
+    table = _blend_table(fill, bg)
+    left = [[table[hit] for hit in row] for row in _corner_hits(radius)]
+    right = [list(reversed(row)) for row in left]
+    return (
+        _photo(radius, radius, left),
+        _photo(radius, radius, right),
+        _photo(radius, radius, list(reversed(left))),
+        _photo(radius, radius, list(reversed(right))),
+    )
 
 
 def _render_round(width, height, radius, fill, bg):
@@ -213,12 +274,6 @@ def _render_round(width, height, radius, fill, bg):
     return image
 
 
-def _render(width, height, pixel):
-    image = tk.PhotoImage(width=width, height=height)
-    for y in range(height):
-        row = " ".join(_hex(*pixel(x, y)) for x in range(width))
-        image.put("{" + row + "}", to=(0, y))
-    return image
 
 
 def _coverage(x, y, inside):

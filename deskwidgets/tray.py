@@ -11,7 +11,7 @@ import threading
 import time
 from ctypes import wintypes
 
-from deskwidgets import config
+from deskwidgets import config, log
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -31,6 +31,7 @@ CALLBACK_MESSAGE = WM_APP + 1
 _WM_START = WM_APP + 2
 
 NIM_ADD = 0x00000000
+NIM_MODIFY = 0x00000001
 NIM_DELETE = 0x00000002
 NIM_SETVERSION = 0x00000004
 NIF_MESSAGE = 0x00000001
@@ -403,8 +404,13 @@ class Tray:
             return
         flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
         data = self._data(flags)
-        if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(data)):
-            print(f"tray icon add failed ({ctypes.get_last_error()})", flush=True)
+        added = bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(data)))
+        if not added and retrying:
+            # A busy Explorer can time out NIM_ADD yet still add the icon; then every later
+            # NIM_ADD fails because it exists. NIM_MODIFY succeeds only if it really is there.
+            added = bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(data)))
+        if not added:
+            log.record("tray_add_failed", ctypes.get_last_error() % 1000)
             self.added = False
             if not retrying:
                 self._retries_left = 8
@@ -415,7 +421,7 @@ class Tray:
         data.uVersion = NOTIFYICON_VERSION_4
         self._version4 = bool(shell32.Shell_NotifyIconW(NIM_SETVERSION, ctypes.byref(data)))
         if not self._version4:
-            print(f"tray icon version failed ({ctypes.get_last_error()})", flush=True)
+            log.record("tray_version_failed", ctypes.get_last_error() % 1000)
         self.added = True
 
     def _data(self, flags):
@@ -447,7 +453,7 @@ class Tray:
             None,
         )
         if not hwnd:
-            print(f"tray window failed ({ctypes.get_last_error()})", flush=True)
+            log.record("tray_window_failed", ctypes.get_last_error() % 1000)
             return None
         return hwnd
 
@@ -457,7 +463,7 @@ class Tray:
         height = user32.GetSystemMetrics(SM_CYSMICON) or width
         handle = user32.LoadImageW(None, path, IMAGE_ICON, width, height, LR_LOADFROMFILE)
         if not handle:
-            print(f"tray icon file failed ({ctypes.get_last_error()})", flush=True)
+            log.record("tray_icon_failed", ctypes.get_last_error() % 1000)
             return None
         return handle
 
@@ -472,7 +478,7 @@ def _ensure_class():
     window_class.lpszClassName = _CLASS_NAME
     atom = user32.RegisterClassW(ctypes.byref(window_class))
     if not atom and ctypes.get_last_error() != ERROR_CLASS_ALREADY_EXISTS:
-        print(f"tray class failed ({ctypes.get_last_error()})", flush=True)
+        log.record("tray_class_failed", ctypes.get_last_error() % 1000)
         return
     _class_ready = True
 

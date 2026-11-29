@@ -198,11 +198,26 @@ class Card(tk.Toplevel):
             self._on_sign_out()
 
 
+    def origin(self):
+        """Real window position, also right while the card is withdrawn (winfo_x/y are not)."""
+        pos = winapi.window_origin(self._hwnd)
+        if pos is None:
+            return self.winfo_x(), self.winfo_y()
+        return pos
+
     def show_on_screen(self, origin, size):
         width = size[0]
-        x, y = origin
-        if not winapi.on_screen(self.winfo_x(), self.winfo_y(), width):
-            self.geometry(f"+{x}+{y}")
+        x, y = self.origin()
+        if not winapi.on_screen(x, y, width):
+            # Remembered origins follow the card, so they can be off-screen too (monitor
+            # unplugged). Fall back to the work area's top-right corner, which always is.
+            if winapi.on_screen(origin[0], origin[1], width):
+                target = origin
+            else:
+                left, top, right, _bottom = winapi.work_area()
+                margin = self.s(theme.MARGIN)
+                target = (max(left, right - margin - width), top + margin)
+            self.move_to(*target)
         winapi.refresh_card_style(self._hwnd, theme.current() == "dark")
         self.deiconify()
         if self.glass:
@@ -393,7 +408,7 @@ class Card(tk.Toplevel):
         height = int(height)
         if height < 1 or height == self.height:
             return
-        x, y = self.winfo_x(), self.winfo_y()
+        x, y = self.origin()
         self.height = height
         self.geometry(f"{self.width}x{self.height}+{x}+{y}")
         self.canvas.configure(width=self.width, height=self.height)
@@ -537,7 +552,8 @@ class Card(tk.Toplevel):
 
     def nudge(self, dx, dy):
         if dx or dy:
-            self.move_to(self.winfo_x() + int(dx), self.winfo_y() + int(dy))
+            x, y = self.origin()
+            self.move_to(x + int(dx), y + int(dy))
 
     def move_to(self, x, y):
         # Tk applies geometry changes at idle time. A z-order SetWindowPos (restack_desktop,
@@ -684,6 +700,7 @@ class Card(tk.Toplevel):
         self.activate(action, payload)
 
     def popup_menu(self):
+        winapi.forget_startup_state()  # the user may have changed it in Windows Settings
         self.refresh_menu()
         x = self.winfo_rootx() + self.width - self.s(12)
         y = self.winfo_rooty() + self.s(40)
@@ -699,6 +716,7 @@ class Card(tk.Toplevel):
         action, payload = self.hit_test(event.x, event.y)
         if self.open_context(action, payload, event):
             return
+        winapi.forget_startup_state()  # the user may have changed it in Windows Settings
         self.refresh_menu()
         self._menu.tk_popup(event.x_root, event.y_root)
         self._menu.grab_release()

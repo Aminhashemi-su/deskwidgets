@@ -269,6 +269,46 @@ class CardWindowTests(unittest.TestCase):
         winapi.settle_cards()
 
 
+    def test_hidden_card_keeps_its_real_position_when_data_resizes_it(self):
+        """Regression: Tk reports a made-up spot for a never-shown card; saves used it."""
+        card = Card(
+            self.root,
+            (200, 120),
+            (900, 100),
+            on_exit=lambda: None,
+            scale=1.0,
+            layer=0,
+            title="DeskWidgets Calendar",
+            shown=False,
+        )
+        self.root.update()
+        self.assertEqual(card.origin(), (900, 100))
+        card._resize(300)  # data arrived while hidden
+        self.root.update()
+        self.assertEqual(card.origin(), (900, 100))
+        card.nudge(10, 0)
+        self.assertEqual(card.origin(), (910, 100))
+
+    def test_show_on_screen_brings_an_off_screen_card_back(self):
+        card = Card(
+            self.root,
+            (200, 120),
+            (-5000, -5000),
+            on_exit=lambda: None,
+            scale=1.0,
+            layer=0,
+            title="DeskWidgets To Do",
+            shown=True,
+        )
+        self.root.update()
+        card.show_on_screen((-5000, -5000), (200, 120))  # remembered spot is off-screen too
+        winapi.lift_cards([card.hwnd], focus=False)
+        self.root.update()
+        x, y = card.origin()
+        self.assertTrue(winapi.on_screen(x, y, 200), (x, y))
+        winapi.settle_cards()
+
+
 class DesktopZOrderTests(unittest.TestCase):
     def tearDown(self):
         winapi._lifted = False

@@ -304,8 +304,9 @@ class BackoffTests(unittest.TestCase):
         self.assertEqual(calendar_wait(True, Fetch("skip"), 2, 200, None, normal), (normal, 0))
         self.assertEqual(calendar_wait(True, None, 0, 200, None, normal), (normal, 0))
         self.assertEqual(calendar_wait(False, Fetch("ok"), 0, 500, None, normal), (60, 1))
+        # A Google 503 carries no Retry-After here: back off, never retry every second.
         self.assertEqual(
-            calendar_wait(True, Fetch("error", status=503), 2, 200, 30, normal), (1, 2)
+            calendar_wait(True, Fetch("error", status=503), 2, 200, 30, normal), (300, 3)
         )
 
 

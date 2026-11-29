@@ -9,11 +9,18 @@ from deskwidgets import winapi
 
 
 class StartupCommandTests(unittest.TestCase):
+    def setUp(self):
+        winapi.forget_startup_state()
+
+    def tearDown(self):
+        winapi.forget_startup_state()
+
     def test_the_command_quotes_pythonw_and_run_pyw(self):
         command = winapi.app_command()
         self.assertTrue(command.startswith('"'))
         self.assertIn(".venv\\Scripts\\pythonw.exe", command)
-        self.assertTrue(command.endswith('run.pyw"'))
+        # --startup keeps the login launch quiet (no focus steal, hidden cards stay hidden).
+        self.assertTrue(command.endswith('run.pyw" --startup'))
         self.assertEqual(command.count('"'), 4)
 
     def test_on_writes_the_value_and_off_deletes_it(self):
@@ -68,9 +75,16 @@ class StartupCommandTests(unittest.TestCase):
             ) as set_aumid:
                 self.assertEqual(winapi.set_app_user_model_id(), 0)
                 set_aumid.assert_not_called()
-            with mock.patch.object(winapi, "_msix_startup_enabled", return_value=True) as read_fn:
+            with mock.patch.object(winapi, "_msix_startup_state", return_value=True) as read_fn:
                 self.assertTrue(winapi.starts_with_windows())
+                self.assertTrue(winapi.starts_with_windows())  # cached: one WinRT round trip
                 read_fn.assert_called_once()
+            winapi.forget_startup_state()
+            # A timed-out read (None) shows as off but is not cached, so the next menu asks again.
+            with mock.patch.object(winapi, "_msix_startup_state", side_effect=[None, True]) as read_fn:
+                self.assertFalse(winapi.starts_with_windows())
+                self.assertTrue(winapi.starts_with_windows())
+                self.assertEqual(read_fn.call_count, 2)
             with mock.patch.object(winapi, "_set_msix_startup_enabled", side_effect=[True, False]) as set_fn:
                 self.assertTrue(winapi.set_starts_with_windows(True))
                 self.assertFalse(winapi.set_starts_with_windows(False))

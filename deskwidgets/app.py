@@ -18,6 +18,9 @@ from deskwidgets.model import apply_task_order, month_fetch_bounds_naive, up_nex
 from deskwidgets.worker import Worker
 
 
+_EXIT_WRITE_WAIT_SEC = 3.0
+
+
 class App:
     def __init__(self, root, scale, background_launch=False):
         self.root = root
@@ -66,6 +69,7 @@ class App:
         self._refresh_after = {"calendar": None, "tasks": None, "edit": None}
         self._settle_after = None
         self._trim_after = None
+        self._startup_retry_after = None
         self._tray = None
         today = date.today()
         self._month = today.replace(day=1)
@@ -229,7 +233,11 @@ class App:
 
     def _settle_raised(self):
         self._settle_after = None
-        if self._calendar._over or self._todo._over or winapi.cards_have_foreground():
+        if winapi.cards_have_foreground():
+            # The foreground hook settles the cards once focus moves to another window;
+            # polling here could keep waking the app for hours.
+            return
+        if self._calendar._over or self._todo._over:
             self._settle_after = self.root.after(1500, self._settle_raised)
             return
         winapi.settle_cards()
@@ -322,10 +330,8 @@ class App:
 
     def _place_stacked_todo(self):
         gap = theme.px(theme.STACK_GAP, self.scale)
-        self._todo.move_to(
-            self._calendar.winfo_x(),
-            self._calendar.winfo_y() + self._calendar.height + gap,
-        )
+        x, y = self._calendar.origin()
+        self._todo.move_to(x, y + self._calendar.height + gap)
 
     def follow_windows_theme(self):
         name = "light" if winapi.apps_use_light_theme() else "dark"
@@ -397,6 +403,11 @@ class App:
             except tk.TclError:
                 pass
             self._settle_after = None
+        try:
+            # A delete still in its 5 s undo window is sent rather than lost.
+            self._todo.commit_pending_delete()
+        except Exception as exc:
+            log.record(log.error_kind(exc))
         self._save()
         if self._tray is not None:
             try:
@@ -406,6 +417,8 @@ class App:
             self._tray = None
         winapi.unhook()
         self._worker.shutdown()
+        # Let queued task writes (add, complete, delete) reach Graph, but never hang exit.
+        self._worker.join(_EXIT_WRITE_WAIT_SEC if self._edits else 0.2)
         try:
             self._graph.session.close()
         except Exception:
@@ -474,14 +487,50 @@ class App:
             self._load("refresh", clear=False, hwnd=self._calendar.hwnd)
 
     def _retry(self):
+        if self._awaiting_first_sign_in():
+            self._retry_startup()
+            return
         self._load("refresh", clear=not self._have, hwnd=self._calendar.hwnd, with_tasks=False)
 
     def _retry_tasks(self):
+        if self._awaiting_first_sign_in():
+            self._retry_startup()
+            return
         self._load("refresh", clear=not self._tasks_ok, hwnd=self._todo.hwnd, with_tasks=True, tasks_only=True)
+
+    def _awaiting_first_sign_in(self):
+        return not self._signed_in and not self._signed_out and not self._exiting
+
+    def _schedule_startup_retry(self):
+        if self._startup_retry_after is not None:
+            try:
+                self.root.after_cancel(self._startup_retry_after)
+            except tk.TclError:
+                pass
+        self._startup_retry_after = self.root.after(
+            config.AUTH_RETRY_SEC * 1000, self._retry_startup
+        )
+
+    def _retry_startup(self):
+        """Startup sign-in failed for a temporary reason (no network yet): try again quietly.
+
+        Loads both cards, so whichever card's Retry was pressed, neither is left without data
+        or a refresh timer.
+        """
+        if self._startup_retry_after is not None:
+            try:
+                self.root.after_cancel(self._startup_retry_after)
+            except tk.TclError:
+                pass
+            self._startup_retry_after = None
+        if not self._awaiting_first_sign_in():
+            return
+        self._load("startup", clear=True, hwnd=self._calendar.hwnd, with_tasks=True)
 
     def _pick_list(self, list_id):
         if list_id == self._list_id:
             return
+        self._todo.commit_pending_delete()
         self._list_id = list_id
         self._save()
         self._todo.show_loading(True)
@@ -533,6 +582,9 @@ class App:
             else:
                 token = self._auth.silent_token()
             if not token:
+                if mode != "interactive" and self._auth.last_failure_transient():
+                    log.record("auth_retry")
+                    return ("retry",)
                 if mode == "refresh":
                     log.record("auth")
                 return ("out",)
@@ -544,6 +596,9 @@ class App:
                 hidden = set(self._hidden)
                 pulled = self._pull(token, start, end, hidden)
                 if pulled[0] == "out":
+                    if self._auth.last_failure_transient():
+                        log.record("auth_retry")
+                        return ("retry",)
                     if mode == "refresh":
                         log.record("auth")
                     return ("out",)
@@ -564,6 +619,9 @@ class App:
             if do_tasks:
                 task_load, task_status, task_retry = self._task_pull(token)
                 if task_status == 401:
+                    if self._auth.last_failure_transient():
+                        log.record("auth_retry")
+                        return ("retry",)
                     if mode == "refresh":
                         log.record("auth")
                     return ("out",)
@@ -586,6 +644,15 @@ class App:
                     self._finish_tasks(task_gen, None, 0, None)
                 if mode == "interactive":
                     self._raise_briefly(focus=True)
+                return
+            if value and value[0] == "retry":
+                # Temporary sign-in failure: stay signed in and back off like any load error.
+                if current_cal:
+                    self._finish_calendar(cal_gen, "err", None, clear, 0, None)
+                if current_task:
+                    self._finish_tasks(task_gen, None, 0, None)
+                if self._awaiting_first_sign_in():
+                    self._schedule_startup_retry()
                 return
             if not value or value[0] == "out":
                 if current_cal:
@@ -696,7 +763,8 @@ class App:
         return loaded, status, retry
 
     def _add_task(self, temp_id, title):
-        if not self._list_id:
+        list_id = self._list_id
+        if not list_id:
             self._todo.drop(temp_id)
             self._todo.note("Couldn't save")
             return
@@ -706,12 +774,12 @@ class App:
             token = self._auth.silent_token()
             if not token:
                 return ("out", temp_id, 0, None)
-            status, task = self._graph.create_task(token, self._list_id, title)
+            status, task = self._graph.create_task(token, list_id, title)
             if status == 401:
                 token = self._auth.silent_token(force_refresh=True)
                 if not token:
                     return ("out", temp_id, 401, None)
-                status, task = self._graph.create_task(token, self._list_id, title)
+                status, task = self._graph.create_task(token, list_id, title)
             return ("add", temp_id, status, task)
 
         def done(value, error):
@@ -722,28 +790,29 @@ class App:
                 return
             follow = self._todo.swapped(value[1], value[3])
             if follow == "done":
-                self._complete_task(value[3].id, True)
+                self._complete_task(value[3].id, True, list_id)
             elif follow == "drop":
                 task = value[3]
-                self._remove_task(task, 0)
+                self._remove_task(task, 0, list_id)
             if self._edits == 0:
                 self._arm("edit", config.EDIT_SETTLE_SEC)
 
         self._worker.submit(work, done)
 
     def _rename_task(self, task_id, title, previous):
+        list_id = self._list_id
         self._edits += 1
 
         def work():
             token = self._auth.silent_token()
             if not token:
                 return 0
-            status = self._graph.update_task(token, self._list_id, task_id, {"title": title})
+            status = self._graph.update_task(token, list_id, task_id, {"title": title})
             if status == 401:
                 token = self._auth.silent_token(force_refresh=True)
                 if not token:
                     return 401
-                status = self._graph.update_task(token, self._list_id, task_id, {"title": title})
+                status = self._graph.update_task(token, list_id, task_id, {"title": title})
             return status
 
         def done(value, error):
@@ -758,7 +827,8 @@ class App:
         self._worker.submit(work, done)
 
     def _set_task_importance(self, task_id, important, previous):
-        if str(task_id).startswith("local-") or not self._list_id:
+        list_id = self._list_id
+        if str(task_id).startswith("local-") or not list_id:
             return
         level = "high" if important else "normal"
         self._edits += 1
@@ -768,14 +838,14 @@ class App:
             if not token:
                 return 0
             status = self._graph.update_task(
-                token, self._list_id, task_id, {"importance": level}
+                token, list_id, task_id, {"importance": level}
             )
             if status == 401:
                 token = self._auth.silent_token(force_refresh=True)
                 if not token:
                     return 401
                 status = self._graph.update_task(
-                    token, self._list_id, task_id, {"importance": level}
+                    token, list_id, task_id, {"importance": level}
                 )
             return status
 
@@ -790,9 +860,10 @@ class App:
 
         self._worker.submit(work, done)
 
-    def _complete_task(self, task_id, completed):
+    def _complete_task(self, task_id, completed, list_id=None):
         if str(task_id).startswith("local-"):
             return
+        list_id = list_id or self._list_id
         status_name = "completed" if completed else "notStarted"
         self._edits += 1
 
@@ -801,14 +872,14 @@ class App:
             if not token:
                 return 0
             status = self._graph.update_task(
-                token, self._list_id, task_id, {"status": status_name}
+                token, list_id, task_id, {"status": status_name}
             )
             if status == 401:
                 token = self._auth.silent_token(force_refresh=True)
                 if not token:
                     return 401
                 status = self._graph.update_task(
-                    token, self._list_id, task_id, {"status": status_name}
+                    token, list_id, task_id, {"status": status_name}
                 )
             return status
 
@@ -822,27 +893,29 @@ class App:
 
         self._worker.submit(work, done)
 
-    def _remove_task(self, task, index):
+    def _remove_task(self, task, index, list_id=None):
         if str(task.id).startswith("local-"):
             return
+        list_id = list_id or self._list_id
         self._edits += 1
 
         def work():
             token = self._auth.silent_token()
             if not token:
                 return 0
-            status = self._graph.remove_task(token, self._list_id, task.id)
+            status = self._graph.remove_task(token, list_id, task.id)
             if status == 401:
                 token = self._auth.silent_token(force_refresh=True)
                 if not token:
                     return 401
-                status = self._graph.remove_task(token, self._list_id, task.id)
+                status = self._graph.remove_task(token, list_id, task.id)
             return status
 
         def done(value, error):
             self._edits = max(0, self._edits - 1)
             if error or not value or value not in (200, 204):
-                self._todo.restore(task, index)
+                if list_id == self._list_id:
+                    self._todo.restore(task, index)
                 self._todo.note("Couldn't delete")
                 return
             if self._edits == 0:
@@ -1042,23 +1115,25 @@ class App:
             self._outlook = loaded
         elif clear:
             self._outlook = None
-        show_kind, view = present(outlook_ok, self._outlook, self._google_view)
-        if view is not None and show_kind in ("ok", "stale") and bounds is not None:
-            self._cal_range = bounds
-        self._show_calendar(show_kind, view, clear)
-        if view is not None and show_kind in ("ok", "stale") and bounds is not None:
-            self._remember_range(bounds, self._outlook, self._google_view)
-        if not self._signed_in or self._exiting:
-            return
-        delay, self._cal_fails = calendar_wait(
-            outlook_ok,
-            google,
-            self._cal_fails,
-            status,
-            retry_after,
-            config.CALENDAR_REFRESH_SEC,
-        )
-        self._arm("calendar", delay)
+        try:
+            show_kind, view = present(outlook_ok, self._outlook, self._google_view)
+            if view is not None and show_kind in ("ok", "stale") and bounds is not None:
+                self._cal_range = bounds
+            self._show_calendar(show_kind, view, clear)
+            if view is not None and show_kind in ("ok", "stale") and bounds is not None:
+                self._remember_range(bounds, self._outlook, self._google_view)
+        finally:
+            # A drawing error must never stop the refresh timer.
+            if self._signed_in and not self._exiting:
+                delay, self._cal_fails = calendar_wait(
+                    outlook_ok,
+                    google,
+                    self._cal_fails,
+                    status,
+                    retry_after,
+                    config.CALENDAR_REFRESH_SEC,
+                )
+                self._arm("calendar", delay)
 
     def _finish_tasks(self, gen, loaded, status, retry_after):
         if gen != self._task_gen:
@@ -1066,13 +1141,15 @@ class App:
         self._task_busy = False
         self._task_at = time.monotonic()
         ok = loaded is not None
-        self._show_tasks(loaded)
-        if not self._signed_in or self._exiting:
-            return
-        delay, self._task_fails = schedule.next_delay(
-            ok, self._task_fails, status, retry_after, config.TASK_REFRESH_SEC
-        )
-        self._arm("tasks", delay)
+        try:
+            self._show_tasks(loaded)
+        finally:
+            # A drawing error must never stop the refresh timer.
+            if self._signed_in and not self._exiting:
+                delay, self._task_fails = schedule.next_delay(
+                    ok, self._task_fails, status, retry_after, config.TASK_REFRESH_SEC
+                )
+                self._arm("tasks", delay)
 
     def _schedule(self, delay_ms, fn):
         self.root.after(delay_ms, fn)
@@ -1116,8 +1193,8 @@ class App:
 
     def _remember(self):
         self._origins = (
-            (self._calendar.winfo_x(), self._calendar.winfo_y()),
-            (self._todo.winfo_x(), self._todo.winfo_y()),
+            self._calendar.origin(),
+            self._todo.origin(),
         )
         self._sizes = (
             (self._calendar.width, self._calendar.height),
@@ -1185,8 +1262,8 @@ class App:
                     hidden_calendars=tuple(sorted(self._hidden)),
                     list_id=self._list_id,
                     stacked=self._stacked,
-                    calendar=(self._calendar.winfo_x(), self._calendar.winfo_y()),
-                    todo=(self._todo.winfo_x(), self._todo.winfo_y()),
+                    calendar=self._calendar.origin(),
+                    todo=self._todo.origin(),
                     show_calendar=self._calendar_shown,
                     show_todo=self._todo_shown,
                     signed_out=self._signed_out,

@@ -34,6 +34,15 @@ _RECOVERABLE_INTERACTIVE = frozenset((
     pymsalruntime.Response_Status.Status_AccountSwitch,
 ))
 
+# Network or broker hiccups (e.g. right after resume, before Wi-Fi is back). These must
+# not sign the user out; the caller retries with backoff instead.
+_TRANSIENT = frozenset((
+    pymsalruntime.Response_Status.Status_NoNetwork,
+    pymsalruntime.Response_Status.Status_NetworkTemporarilyUnavailable,
+    pymsalruntime.Response_Status.Status_ServerTemporarilyUnavailable,
+    pymsalruntime.Response_Status.Status_TransientError,
+))
+
 
 class Auth:
     def __init__(self):
@@ -44,8 +53,14 @@ class Auth:
         self._access_token = None
         self._access_until = 0.0
         self._pii_off = False
+        self._transient = False
+
+    def last_failure_transient(self):
+        """True when the last token request failed for a temporary reason (worker thread)."""
+        return self._transient
 
     def silent_token(self, force_refresh=False):
+        self._transient = False
         stale_token = None
         with self._lock:
             if force_refresh:
@@ -61,6 +76,9 @@ class Auth:
         self._ensure_pii_off()
         corr_id = _correlation_id()
         account = _read_account(account_id, corr_id)
+        if account is _UNAVAILABLE:
+            self._transient = True
+            return None
         if account is None:
             return None
         params = _auth_params(renew_token=stale_token)
@@ -70,6 +88,7 @@ class Auth:
         )
         if not cb.signal.wait(_SILENT_TIMEOUT_SEC):
             log.record("auth_timeout")
+            self._transient = True
             return None
         return self._accept(cb.result, gen)
 
@@ -81,6 +100,7 @@ class Auth:
             gen = self._gen
         if has_account:
             return self.silent_token()
+        self._transient = False
         self._ensure_pii_off()
         result = _signin_silently()
         return self._accept(result, gen)
@@ -138,7 +158,7 @@ class Auth:
             self._ensure_pii_off()
             corr_id = _correlation_id()
             account = _read_account(account_id, corr_id)
-            if account is None:
+            if account is None or account is _UNAVAILABLE:
                 return
             cb = pymsalruntime.CallbackData()
             pymsalruntime.signout_silently(
@@ -161,7 +181,16 @@ class Auth:
         self._pii_off = True
 
     def _accept(self, result, gen):
-        if result is None or result.get_error():
+        if result is None:
+            # Only a broker timeout gets here (_signin_silently, interactive wait).
+            self._transient = True
+            return None
+        error = result.get_error()
+        if error:
+            try:
+                self._transient = error.get_status() in _TRANSIENT
+            except Exception:
+                self._transient = False
             return None
         token = result.get_access_token()
         if not isinstance(token, str) or not token:
@@ -210,6 +239,11 @@ def _signin_silently():
     return cb.result
 
 
+# _read_account result when the broker could not answer right now (timeout, no network):
+# the account may be fine, so the caller must not sign the user out.
+_UNAVAILABLE = object()
+
+
 def _read_account(account_id, corr_id):
     cb = pymsalruntime.CallbackData()
     pymsalruntime.read_account_by_id(
@@ -217,8 +251,16 @@ def _read_account(account_id, corr_id):
     )
     if not cb.signal.wait(_SILENT_TIMEOUT_SEC):
         log.record("auth_timeout")
+        return _UNAVAILABLE
+    if cb.result is None:
         return None
-    if cb.result is None or cb.result.get_error():
+    error = cb.result.get_error()
+    if error:
+        try:
+            if error.get_status() in _TRANSIENT:
+                return _UNAVAILABLE
+        except Exception:
+            pass
         return None
     return cb.result.get_account()
 

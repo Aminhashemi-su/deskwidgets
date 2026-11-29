@@ -59,6 +59,7 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x01
 ERROR_ALREADY_EXISTS = 183
 INFINITE = 0xFFFFFFFF
 ASFW_ANY = 0xFFFFFFFF
+WAIT_OBJECT_0 = 0
 MUTEX_NAME = f"Local\\{config.APP_NAME}.Instance"
 EVENT_NAME = f"Local\\{config.APP_NAME}.Show"
 
@@ -175,6 +176,8 @@ def _bind():
     user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
     user32.GetAncestor.restype = ctypes.c_void_p
     user32.GetForegroundWindow.argtypes = []
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
     user32.GetForegroundWindow.restype = ctypes.c_void_p
     user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     user32.SetForegroundWindow.restype = wintypes.BOOL
@@ -330,6 +333,20 @@ def set_dpi_aware():
 def dpi_scale():
     dpi = user32.GetDpiForSystem() or 96
     return dpi / 96
+
+
+def window_origin(hwnd):
+    """Top-left of a window in screen pixels, or None.
+
+    Unlike Tk's winfo_x/winfo_y this is right for a card that is withdrawn and has never
+    been shown (Tk then reports a made-up default spot such as 52,52).
+    """
+    if not hwnd:
+        return None
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(rect)):
+        return None
+    return rect.left, rect.top
 
 
 def work_area():
@@ -663,8 +680,10 @@ def claim_instance(on_show):
     """
     global _mutex, _show_event
     _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(_mutex)
+    # No handle (e.g. access denied because an elevated copy owns it) also means "taken".
+    if not _mutex or ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        if _mutex:
+            kernel32.CloseHandle(_mutex)
         _mutex = None
         user32.AllowSetForegroundWindow(ASFW_ANY)
         event = kernel32.CreateEventW(None, False, False, EVENT_NAME)
@@ -673,10 +692,14 @@ def claim_instance(on_show):
             kernel32.CloseHandle(event)
         return False
     _show_event = kernel32.CreateEventW(None, False, False, EVENT_NAME)
+    if not _show_event:
+        return True  # we still own the mutex; a second launch just cannot wake us
 
     def wait():
         while True:
-            kernel32.WaitForSingleObject(_show_event, INFINITE)
+            # WAIT_FAILED would otherwise spin on_show() forever.
+            if kernel32.WaitForSingleObject(_show_event, INFINITE) != WAIT_OBJECT_0:
+                return
             on_show()
 
     threading.Thread(target=wait, name="desk-show", daemon=True).start()
@@ -692,18 +715,42 @@ def app_command():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     pythonw = os.path.join(root, ".venv", "Scripts", "pythonw.exe")
     script = os.path.join(root, "run.pyw")
-    return f'"{pythonw}" "{script}"'
+    return f'"{pythonw}" "{script}" --startup'
+
+
+def _legacy_app_command():
+    return app_command()[: -len(" --startup")]
+
+
+# The StartupTask query costs a WinRT round trip on a helper thread (Tk waits for it), so
+# read it once and refresh it only when the user opens a menu or changes the setting.
+_startup_cache = None
+
+
+def forget_startup_state():
+    global _startup_cache
+    _startup_cache = None
 
 
 def starts_with_windows():
+    global _startup_cache
+    if _startup_cache is None:
+        value = _read_starts_with_windows()
+        if value is None:
+            return False  # unknown right now (WinRT timed out): ask again next time
+        _startup_cache = value
+    return _startup_cache
+
+
+def _read_starts_with_windows():
     if is_packaged():
-        return _msix_startup_enabled()
+        return _msix_startup_state()
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
             value, _kind = winreg.QueryValueEx(key, _RUN_VALUE)
     except OSError:
         return False
-    return value == app_command()
+    return value in (app_command(), _legacy_app_command())
 
 
 def set_starts_with_windows(enabled):
@@ -712,7 +759,12 @@ def set_starts_with_windows(enabled):
     Returns the effective enabled state (in MSIX, Windows may deny enabling if the
     user disabled startup in Settings/Task Manager).
     """
-    enabled = bool(enabled)
+    global _startup_cache
+    _startup_cache = _write_starts_with_windows(bool(enabled))
+    return _startup_cache
+
+
+def _write_starts_with_windows(enabled):
     if is_packaged():
         return bool(_set_msix_startup_enabled(enabled))
     if enabled:
@@ -910,6 +962,11 @@ def _with_msix_startup_task(action):
 
 
 def _msix_startup_enabled():
+    return bool(_msix_startup_state())
+
+
+def _msix_startup_state():
+    """True/False, or None when StartupTask could not be read."""
     def read_state(task_ptr):
         state = ctypes.c_int32(0)
         hr = _com_vcall(
@@ -918,17 +975,27 @@ def _msix_startup_enabled():
             ctypes.c_long,
             (ctypes.POINTER(ctypes.c_int32), ctypes.byref(state)),
         )
+        if hr < 0:
+            return None
         # StartupTaskState: 2 = Enabled, 4 = EnabledByPolicy
-        return hr >= 0 and state.value in (2, 4)
+        return state.value in (2, 4)
 
-    return bool(_with_msix_startup_task(read_state))
+    result = _with_msix_startup_task(read_state)
+    return None if result is None else bool(result)
 
 
 def _set_msix_startup_enabled(enabled):
     def apply_state(task_ptr):
         if not enabled:
             _com_vcall(task_ptr, 7, ctypes.c_long)  # IStartupTask::Disable
-            return False
+            state = ctypes.c_int32(0)
+            hr = _com_vcall(
+                task_ptr,
+                8,
+                ctypes.c_long,
+                (ctypes.POINTER(ctypes.c_int32), ctypes.byref(state)),
+            )  # IStartupTask::get_State
+            return hr >= 0 and state.value in (2, 4)
         op = ctypes.c_void_p()
         hr = _com_vcall(
             task_ptr,

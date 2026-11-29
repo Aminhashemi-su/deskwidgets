@@ -10,6 +10,7 @@ from deskwidgets.model import CalendarInfo, Event, Task, TaskList, colour_for, o
 _GRAPH = "graph.microsoft.com"
 _RETRY = frozenset((429, 503, 504))
 _RETRY_CAP = 300
+_INLINE_RETRY_MAX = 5
 _CALENDAR_LIST_TTL = 3600.0
 _TODO_LIST_TTL = 3600.0
 # location is the place name only. The card keeps displayName and nothing else.
@@ -128,7 +129,9 @@ class Graph:
             return None
         response = self._send("GET", url, token, params, None)
         if response is not None and response.status_code in _RETRY:
-            time.sleep(self.retry_after or 1)
+            # One short inline retry only: a long Retry-After is left to the scheduler so the
+            # single worker thread never blocks task edits for minutes.
+            time.sleep(min(self.retry_after or 1, _INLINE_RETRY_MAX))
             response = self._send("GET", url, token, params, None)
         return response
 
@@ -258,7 +261,9 @@ class Graph:
             return None
         response = self._send(method, url, token, None, body)
         if method != "POST" and response is not None and response.status_code in _RETRY:
-            time.sleep(self.retry_after or 1)
+            # One short inline retry only: a long Retry-After is left to the scheduler so the
+            # single worker thread never blocks task edits for minutes.
+            time.sleep(min(self.retry_after or 1, _INLINE_RETRY_MAX))
             response = self._send(method, url, token, None, body)
         return response
 

@@ -22,7 +22,9 @@ class ScheduleTests(unittest.TestCase):
     def test_throttle_waits_for_retry_after_and_caps_at_five_minutes(self):
         self.assertEqual(next_delay(False, 2, 429, 30, 600), (30, 2))
         self.assertEqual(next_delay(False, 2, 503, 9999, 600), (300, 2))
-        self.assertEqual(next_delay(False, 0, 504, None, 600), (1, 0))
+        # Without Retry-After, throttling backs off instead of retrying every second.
+        self.assertEqual(next_delay(False, 0, 504, None, 600), (60, 1))
+        self.assertEqual(next_delay(False, 1, 429, None, 600), (120, 2))
 
     def test_focus_after_sixty_seconds(self):
         self.assertTrue(focus_due(None, 100, 60))

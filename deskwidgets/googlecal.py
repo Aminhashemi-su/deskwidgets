@@ -64,7 +64,7 @@ class GoogleCal:
     def client(self):
         """The checked client file, or None when Google is not set up."""
         if self._config is None:
-            if winapi.is_packaged() and importlib.util.find_spec("google_auth_oauthlib") is None:
+            if winapi.is_packaged() and not _google_library_present():
                 return None
             self._config = load_client(self._client_file)
         return self._config
@@ -341,6 +341,17 @@ class GoogleCal:
         except (winhttp.HttpError, OSError):
             self._transport = "google_net"
             return None
+
+
+_google_library = None
+
+
+def _google_library_present():
+    """find_spec probes the disk; the answer cannot change while the app runs."""
+    global _google_library
+    if _google_library is None:
+        _google_library = importlib.util.find_spec("google_auth_oauthlib") is not None
+    return _google_library
 
 
 def folder():

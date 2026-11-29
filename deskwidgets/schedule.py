@@ -9,16 +9,18 @@ def next_delay(ok, fails, status, retry_after, normal):
     """Return (seconds, new failure count).
 
     Success waits the normal interval and clears the climb. 429, 503, and 504
-    wait for Retry-After, never longer than five minutes, and do not climb.
-    Any other failure waits 1, 2, 5, then 10 minutes.
+    with a Retry-After wait for it, never longer than five minutes, and do not
+    climb. Without one, and for any other failure, wait 1, 2, 5, then 10 minutes.
     """
     if ok:
         return normal, 0
-    if status in _THROTTLE:
-        wait = 1
-        if isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after > 0:
-            wait = retry_after
-        return min(RETRY_CAP, wait), fails
+    if (
+        status in _THROTTLE
+        and isinstance(retry_after, int)
+        and not isinstance(retry_after, bool)
+        and retry_after > 0
+    ):
+        return min(RETRY_CAP, retry_after), fails
     step = BACKOFF_SEC[min(max(int(fails), 0), len(BACKOFF_SEC) - 1)]
     return step, fails + 1
 
