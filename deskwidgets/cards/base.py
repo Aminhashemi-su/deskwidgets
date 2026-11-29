@@ -276,6 +276,48 @@ class Card(tk.Toplevel):
         """Return (title, subtitle, accent, row_top) for a truncated hovered item, or None."""
         return None
 
+    def bind_scroll(self, widgets, on_step):
+        """Call on_step(-1) / on_step(1) for each scroll notch up / down over these widgets.
+
+        A mouse wheel sends <MouseWheel> in notches of 120. Tk 9 sends touchpad
+        swipes as <TouchpadScroll> instead, in small packed deltas, so those are
+        added up until they make a whole notch.
+        """
+        acc = [0]
+
+        def notch(delta):
+            if (delta > 0) != (acc[0] > 0):
+                acc[0] = 0  # A swipe the other way starts fresh, so reversing reacts at once.
+            acc[0] += delta
+            if abs(acc[0]) < 120:
+                return
+            steps = int(acc[0] / 120)
+            acc[0] -= steps * 120
+            # Positive delta is "up", like the wheel.
+            on_step(-1 if steps > 0 else 1)
+
+        def wheel(event):
+            acc[0] = 0
+            if event.delta:
+                on_step(-1 if event.delta > 0 else 1)
+            return "break"
+
+        def touchpad(event):
+            # %D packs the x delta in the high 16 bits and y in the low 16, both signed.
+            dy = event.delta & 0xFFFF
+            if dy >= 0x8000:
+                dy -= 0x10000
+            if dy:
+                notch(dy)
+            return "break"
+
+        for widget in widgets:
+            widget.bind("<MouseWheel>", wheel)
+            try:
+                widget.bind("<TouchpadScroll>", touchpad)
+            except tk.TclError:
+                pass  # Tk 8.6 has no touchpad event; there the touchpad sends <MouseWheel>.
+
     def hide_tooltip(self):
         if self._tip_timer is not None:
             try:

@@ -95,6 +95,8 @@ class CalendarCard(Card):
         self._rows = []
         self._scroll = 0
         self._scroll_info = (0, 0, 0, ())
+        self._sb = None
+        self._sb_drag = False
         self._truncated = {}
         self._moment = datetime.now().astimezone()
         self._wake = None
@@ -102,8 +104,7 @@ class CalendarCard(Card):
         self._event_menu = None
         self._menu_sig = None
         self._drawn_view = None
-        self.bind("<MouseWheel>", self._wheel)
-        self.canvas.bind("<MouseWheel>", self._wheel)
+        self.bind_scroll((self, self.canvas), self._wheel)
         self.show_signed_out()
 
     def note_month(self, year, month, selected):
@@ -265,6 +266,7 @@ class CalendarCard(Card):
         self._today_id = None
         self._hot_icons = {}
         self._truncated = {}
+        self._sb = None
         if self.mode in ("out", "signing"):
             self.draw_signed_out(
                 theme.CALENDAR,
@@ -322,7 +324,7 @@ class CalendarCard(Card):
             self._scroll_by(2)
 
     def hover_detail(self, action):
-        return action in ("event", "more", "scroll_up", "scroll_down", "day")
+        return action in ("event", "more", "scroll_up", "scroll_down", "day", "scrollbar")
 
     def hover_key(self, action, payload):
         if action == "day":
@@ -336,25 +338,58 @@ class CalendarCard(Card):
             return self._truncated.get(id(payload))
         return None
 
-    def _wheel(self, event):
+    def _wheel(self, step):
         self.hide_tooltip()
         if self.mode != "data":
-            return "break"
+            return
         above, below, _vis, _hidden = self._scroll_info
         if above == 0 and below == 0:
-            return "break"
-        step = -1 if event.delta > 0 else 1
+            return
         self._scroll_by(step)
-        return "break"
 
     def _scroll_by(self, step):
+        self._scroll_to(self._scroll + step)
+
+    def _scroll_to(self, target):
         above, below, _vis, _hidden = self._scroll_info
-        max_scroll = above + below
-        target = min(max_scroll, max(0, self._scroll + step))
+        target = min(above + below, max(0, int(target)))
         if target == self._scroll:
             return
         self._scroll = target
         self.redraw()
+
+    def _scroll_to_pointer(self, y):
+        """Put the scrollbar thumb's centre under the pointer."""
+        if self._sb is None:
+            return
+        top, track_h, thumb_h, span = self._sb
+        room = track_h - thumb_h
+        if room <= 0:
+            return
+        frac = min(1.0, max(0.0, (y - top - thumb_h / 2) / room))
+        self._scroll_to(round(frac * span))
+
+    def _press(self, event):
+        if self._sb is not None and self.hit_test(event.x, event.y)[0] == "scrollbar":
+            self.hide_tooltip()
+            self._sb_drag = True
+            self._scroll_to_pointer(event.y)
+            return
+        self._sb_drag = False
+        super()._press(event)
+
+    def _motion(self, event):
+        if self._sb_drag:
+            self._scroll_to_pointer(event.y)
+            return
+        super()._motion(event)
+
+    def _release(self, event):
+        if self._sb_drag:
+            self._sb_drag = False
+            self.redraw()
+            return
+        super()._release(event)
 
     def open_context(self, action, payload, event):
         if action != "event":
@@ -787,7 +822,13 @@ class CalendarCard(Card):
         max_scroll = max(1, total - visible)
         thumb_y = top + int(round((track_h - thumb_h) * (start / max_scroll)))
         x = self.width - self.s(8)
-        self.draw_rounded_rect(x, thumb_y, thumb_w, thumb_h, max(1, thumb_w // 2), theme.MUTED, theme.CARD)
+        lit = self._sb_drag or self._hot == "scrollbar"
+        self._sb = (top, track_h, thumb_h, total - visible)
+        self.draw_rounded_rect(
+            x, thumb_y, thumb_w, thumb_h, max(1, thumb_w // 2), theme.SECONDARY if lit else theme.MUTED, theme.CARD
+        )
+        # Wider than the thumb so it is easy to grab; the gutter is clear of the pills.
+        self.add_hit(self.width - self.s(15), top, self.width, top + track_h, "scrollbar")
 
     def _draw_scroll_row(self, row, y):
         """Interactive busy-day scroll row showing remaining today/week events."""

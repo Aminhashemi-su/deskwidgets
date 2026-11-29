@@ -103,9 +103,7 @@ class TodoCard(Card):
         self.entry.bind("<FocusOut>", self._focus_out)
         self.bind("<Escape>", self._escape_drag)
         self.canvas.bind("<Escape>", self._escape_drag)
-        self.bind("<MouseWheel>", self._wheel)
-        self.canvas.bind("<MouseWheel>", self._wheel)
-        self.entry.bind("<MouseWheel>", self._wheel)
+        self.bind_scroll((self, self.canvas, self.entry), self._wheel)
         self.show_signed_out()
 
     def show_signed_out(self):
@@ -1113,15 +1111,13 @@ class TodoCard(Card):
         """Send a delete still in its undo window now (before a list switch or exit)."""
         self._commit_delete()
 
-    def _wheel(self, event):
+    def _wheel(self, step):
         self.hide_tooltip()
         if self.mode != "data" or self._max_scroll() == 0:
-            return "break"
+            return
         if self._editing and self._editing[0] == "rename":
             self._cancel_entry()
-        step = -1 if event.delta > 0 else 1
         self._scroll_by(step)
-        return "break"
 
     def _scroll_by(self, step):
         target = min(self._max_scroll(), max(0, self._scroll + step))
