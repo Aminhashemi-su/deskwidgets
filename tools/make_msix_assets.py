@@ -14,8 +14,8 @@ MSIX_ASSETS = (
     ("StoreListingLogo300.png", 300, 300, 220),
 )
 
-# Widgets board icon. The picker screenshots start as icon placeholders and are replaced
-# by real captures of the widgets (same names, 300 x 304).
+# Widgets board icon. Picker screenshots come from tools/make_widget_screenshots.py; this
+# script only writes icon placeholders when they are missing.
 WIDGET_ICON = ("Icon.png", 64, 64, 56)
 WIDGET_SCREENSHOTS = tuple(
     f"{kind}{mode}.png" for kind in ("Agenda", "Todo", "Month") for mode in ("Light", "Dark")
@@ -85,7 +85,7 @@ def main():
     for name in WIDGET_SCREENSHOTS:
         path = os.path.join(widgets, name)
         if os.path.exists(path):
-            continue  # a real capture; keep it
+            continue  # drawn by make_widget_screenshots; keep it
         write_png(path, 300, 304, center_icon(300, 304, 96))
         print(f"wrote widgets/{name} placeholder")
 

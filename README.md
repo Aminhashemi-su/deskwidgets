@@ -94,6 +94,7 @@ The Store MSIX manifest and asset/packaging scripts live under `packaging/msix/`
 
 ```powershell
 .venv\Scripts\python.exe -m tools.make_msix_assets
+.venv\Scripts\python.exe -m tools.make_widget_screenshots
 .venv\Scripts\python.exe -m tools.build_msix
 ```
 
