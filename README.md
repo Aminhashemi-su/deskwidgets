@@ -33,6 +33,25 @@ The simple, phone-style widgets for Outlook, Google Calendar and Microsoft To Do
 - **Fits into Windows 11:** follows the Windows light or dark theme automatically, offers optional translucent Glass mode, stays on the desktop after Win+D, supports Pin on top and one-click card stacking, and runs quietly from the system tray with no taskbar button.
 - **Light:** about 25 MB of private memory, cards on screen in well under a second, and 0% CPU while idle.
 
+### On the Windows Widgets board
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/widgets/AgendaDark.png">
+    <img src="assets/widgets/AgendaLight.png" alt="Agenda widget: the next event large, then the rest of the week" width="240">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/widgets/TodoDark.png">
+    <img src="assets/widgets/TodoLight.png" alt="To Do widget: the top task highlighted, with rings to tick tasks off" width="240">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/widgets/MonthDark.png">
+    <img src="assets/widgets/MonthLight.png" alt="Month widget: this month with a dot on busy days" width="240">
+  </picture>
+</p>
+
+<sub>Open the Widgets board with Win+W, choose <b>Add widgets</b>, and pick Desk Lite. Shown with example data. Lightweight by design: the board draws Desk Lite cards about as fast as plain text cards.</sub>
+
 ## Why Python
 
 The app is built in plain Python 3.14 with `tkinter`, `ctypes`, WinHTTP, and Microsoft's signed `pymsalruntime` broker runtime — no heavy browser engine, no custom compiled binaries, and full compatibility with Windows Smart App Control.
