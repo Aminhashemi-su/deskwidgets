@@ -50,6 +50,11 @@ class Card(tk.Toplevel):
         self.glass = bool(glass)
         self._signed_in = False
         self._account_name = ""
+        self._accounts = ()  # ((account_id, name), ...) for the menu; names never stored
+        self._active_account = None
+        self._on_add_account = None
+        self._on_switch_account = None
+        self._account_var = None
         self._hits = []
         self._images = []
         self._hot = None
@@ -116,6 +121,19 @@ class Card(tk.Toplevel):
         self._on_glass = on_glass
         self._on_stack = on_stack
 
+    def set_account_actions(self, on_add, on_switch):
+        self._on_add_account = on_add
+        self._on_switch_account = on_switch
+
+    def set_accounts(self, accounts, active_id):
+        """accounts: ((account_id, name or None), ...) with names already cleaned by Auth."""
+        cleaned = tuple((account_id, name or "") for account_id, name in accounts)
+        if cleaned == self._accounts and active_id == self._active_account:
+            return
+        self._accounts = cleaned
+        self._active_account = active_id
+        self.refresh_menu()
+
     def set_can_stack(self, can_stack):
         want = bool(can_stack)
         if want == self._can_stack:
@@ -162,12 +180,41 @@ class Card(tk.Toplevel):
         )
         menu.add_separator()
         if self._signed_in:
-            label = "Signed in as " + self._account_name if self._account_name else "Signed in"
-            menu.add_command(label=label, state="disabled")
+            self._add_account_items(menu)
             menu.add_command(label="Sign out", command=self._sign_out_now)
         else:
             menu.add_command(label="Sign out", state="disabled")
         menu.add_command(label="Exit", command=self._on_exit)
+
+    def _add_account_items(self, menu):
+        """One account: "Signed in as ...". Several: a radio item per account to switch."""
+        accounts = self._accounts
+        if len(accounts) > 1 and self._on_switch_account is not None:
+            self._account_var = tk.StringVar(master=self, value=self._active_account or "")
+            for number, (account_id, name) in enumerate(accounts, 1):
+                if account_id == self._active_account and self._account_name:
+                    name = self._account_name
+                menu.add_radiobutton(
+                    label=name or "Account {0}".format(number),
+                    value=account_id,
+                    variable=self._account_var,
+                    command=lambda chosen=account_id: self._switch_account_now(chosen),
+                )
+        else:
+            self._account_var = None
+            label = "Signed in as " + self._account_name if self._account_name else "Signed in"
+            menu.add_command(label=label, state="disabled")
+        if self._on_add_account is not None:
+            menu.add_command(label="Add account…", command=self._add_account_now)
+
+    def _switch_account_now(self, account_id):
+        # The app decides: during a switch, picking the shown account again cancels it.
+        if self._on_switch_account is not None:
+            self._on_switch_account(account_id)
+
+    def _add_account_now(self):
+        if self._on_add_account is not None:
+            self._on_add_account()
 
     def _refresh_now(self):
         if self._signed_in and self._on_refresh is not None:

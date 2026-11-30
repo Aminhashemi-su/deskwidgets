@@ -29,6 +29,7 @@ The simple, phone-style widgets for Outlook, Google Calendar and Microsoft To Do
 
 - **Calendar:** shows your personal Outlook calendars, plus optional read-only Google calendars. Switch instantly between **Up Next** (today and upcoming days) and **Month** layouts, with colour-coded calendars, ISO week numbers, live `Now` indicator, and calendar filtering.
 - **To Do:** shows one Microsoft To Do list at a time. Add, rename, mark important, drag to reorder (or right-click to move/reset order), complete with a 2-second undo window, and delete with a 5-second undo bar.
+- **Several Microsoft accounts:** add more personal Microsoft accounts from the card menu and switch between them; each account keeps its own To Do list. Sign in always lets you pick the account.
 - **Windows Widgets board:** add **Agenda**, **Month** and **To Do** widgets to the Widgets board (Win+W). Each leads with what's next — your next event in its calendar colour, or your top task — and you can tick tasks off right there. The board talks to the same running app, so there's no second sign-in; if the app isn't running, Windows starts it in the background and it quits again after 10 idle minutes.
 - **Fits into Windows 11:** follows the Windows light or dark theme automatically, offers optional translucent Glass mode, stays on the desktop after Win+D, supports Pin on top and one-click card stacking, and runs quietly from the system tray with no taskbar button.
 - **Light:** about 25 MB of private memory, cards on screen in well under a second, and 0% CPU while idle.
@@ -62,7 +63,7 @@ The app is built in plain Python 3.14 with `tkinter`, `ctypes`, WinHTTP, and Mic
 - Microsoft sign-in goes through the Windows Account Manager (WAM) broker; no Microsoft tokens are written to disk.
 - Optional Google Calendar access is strictly read-only (`calendar.readonly`). Sign-in uses your system browser with PKCE and a one-time loopback redirect on `127.0.0.1` (no OAuth libraries), and the refresh token is encrypted for your Windows user via DPAPI.
 - If you add Desk Lite widgets to the Windows Widgets board, the event and task titles they show are handed to Windows' own widget host on your PC, which may keep the last card it drew. Widget actions only work on items the widget is showing, and are refused while your PC is locked.
-- Nothing is sent anywhere except Microsoft (and Google when configured). Event titles, task titles, and Microsoft account details are never written to disk; `state.json` stores only window layout/preferences and calendar/task IDs.
+- Nothing is sent anywhere except Microsoft (and Google when configured). Event titles, task titles, and Microsoft account names and emails are never written to disk; `state.json` stores only window layout/preferences, calendar/task IDs, and the Windows broker ID of the account you last used (so the app reopens with it).
 
 Full policy: [aminhashemi.com/deskwidgets/privacy](https://aminhashemi.com/deskwidgets/privacy)
 

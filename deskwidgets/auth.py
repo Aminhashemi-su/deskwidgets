@@ -26,14 +26,6 @@ _TOKEN_SKEW_SEC = 120
 _SILENT_TIMEOUT_SEC = 30.0
 _INTERACTIVE_TIMEOUT_SEC = 300.0
 
-_RECOVERABLE_INTERACTIVE = frozenset((
-    pymsalruntime.Response_Status.Status_InteractionRequired,
-    pymsalruntime.Response_Status.Status_AccountUnusable,
-    pymsalruntime.Response_Status.Status_AccountNotFound,
-    pymsalruntime.Response_Status.Status_UserSwitch,
-    pymsalruntime.Response_Status.Status_AccountSwitch,
-))
-
 # Network or broker hiccups (e.g. right after resume, before Wi-Fi is back). These must
 # not sign the user out; the caller retries with backoff instead.
 _TRANSIENT = frozenset((
@@ -45,10 +37,16 @@ _TRANSIENT = frozenset((
 
 
 class Auth:
-    def __init__(self):
+    def __init__(self, preferred_account_id=None):
         self._lock = threading.Lock()
         self._gen = 0
         self._account_id = None
+        # Account chosen in an earlier run. Startup signs in with it instead of the
+        # Windows default account, so a picked second account survives a restart.
+        self._preferred = preferred_account_id if _is_id(preferred_account_id) else None
+        # Accounts signed out this session. Hidden from accounts() even if the broker
+        # sign-out could not run (offline), until the user picks them again.
+        self._removed = set()
         self._username = None
         self._access_token = None
         self._access_until = 0.0
@@ -93,30 +91,44 @@ class Auth:
         return self._accept(cb.result, gen)
 
     def startup_token(self, hwnd):
-        """Silent broker sign-in. Never opens a window."""
+        """Silent broker sign-in. Never opens a window.
+
+        Uses the account remembered from the last run. If that account can't sign in
+        silently, the card shows Sign in rather than quietly switching to the Windows
+        default account. With no remembered account (first run) the default one is used.
+        """
         del hwnd
         with self._lock:
             has_account = self._account_id is not None
+            preferred = self._preferred
+            self._preferred = None  # only the first startup sign-in uses it
+            if not has_account and preferred:
+                self._account_id = preferred
             gen = self._gen
         if has_account:
             return self.silent_token()
+        if preferred:
+            token = self.silent_token()
+            if not token and not self._transient:
+                with self._lock:
+                    if gen == self._gen and self._account_id == preferred:
+                        self._account_id = None
+            return token
         self._transient = False
         self._ensure_pii_off()
         result = _signin_silently()
         return self._accept(result, gen)
 
     def interactive_token(self, hwnd):
-        """Silent broker attempt first; falls back to Windows account picker owned by hwnd."""
+        """Always opens the Windows account picker owned by hwnd.
+
+        No silent attempt first: that signs straight back in with the Windows default
+        account, so after Sign out the user could never choose a different account.
+        """
         with self._lock:
             gen = self._gen
+        self._transient = False
         self._ensure_pii_off()
-        silent = _signin_silently()
-        token = self._accept(silent, gen)
-        if token:
-            return token
-        err = silent.get_error() if silent is not None else None
-        if err is not None and err.get_status() not in _RECOVERABLE_INTERACTIVE:
-            return None
         params = _auth_params()
         cb = pymsalruntime.CallbackData(is_interactive=True)
         parent = int(hwnd) if hwnd else (
@@ -132,42 +144,104 @@ class Auth:
         if not cb.signal.wait(_INTERACTIVE_TIMEOUT_SEC):
             log.record("auth_timeout")
             return None
-        return self._accept(cb.result, gen)
+        token = self._accept(cb.result, gen)
+        if token:
+            with self._lock:
+                self._removed.discard(self._account_id)  # picked again: show it again
+        return token
+
+    def switch_to(self, account_id):
+        """Make an account the broker already knows the active one (worker thread)."""
+        if not _is_id(account_id):
+            return None
+        with self._lock:
+            self._gen += 1
+            self._account_id = account_id
+            self._username = None
+            self._access_token = None
+            self._access_until = 0.0
+        return self.silent_token()
+
+    def account_id(self):
+        """Broker id of the active account: a stable pseudonymous id, no name or email."""
+        with self._lock:
+            return self._account_id
+
+    def accounts(self):
+        """[(account_id, user_name)] the broker knows for this app (worker thread).
+
+        The active account is always included. Names are for the menu only: never
+        logged or stored. None when the broker could not answer (timeout, error): the
+        caller keeps the list it has rather than hiding the other accounts.
+
+        An account signed out this session stays hidden. If the broker still lists it
+        (the sign-out ran offline), the broker sign-out is tried again.
+        """
+        self._ensure_pii_off()
+        found = []
+        retry_sign_out = []
+        try:
+            cb = pymsalruntime.CallbackData()
+            pymsalruntime.discover_accounts(
+                config.CLIENT_ID, _correlation_id(), lambda res, data=cb: data.complete(res)
+            )
+            if not cb.signal.wait(_SILENT_TIMEOUT_SEC):
+                log.record("auth_timeout")
+                return None
+            if cb.result is None or cb.result.get_error():
+                return None
+            for account in cb.result.get_accounts() or ():
+                account_id = account.get_account_id()
+                if not _is_id(account_id) or any(a == account_id for a, _n in found):
+                    continue
+                if account_id in self._removed:
+                    retry_sign_out.append(account)
+                    continue
+                found.append((account_id, _clean_name(account.get_user_name())))
+        except Exception as exc:
+            log.record(type(exc).__name__)
+            return None
+        for account in retry_sign_out:
+            _broker_sign_out(account, _correlation_id())
+        with self._lock:
+            active, name = self._account_id, _clean_name(self._username)
+        if active:
+            if not any(a == active for a, _n in found):
+                found.insert(0, (active, name))
+            elif name:
+                found = [(a, n or name) if a == active else (a, n) for a, n in found]
+        return found
 
     def account_name(self):
         """Menu label only. Callers must not log or store it."""
         with self._lock:
             name = self._username
-        if not isinstance(name, str):
-            return None
-        cleaned = " ".join(name.split())
-        return cleaned[:80] if cleaned else None
+        return _clean_name(name)
 
-    def sign_out(self):
-        """Drop in-memory session and sign out silently in the Windows broker."""
-        with self._lock:
-            self._gen += 1
-            account_id = self._account_id
-            self._account_id = None
-            self._username = None
-            self._access_token = None
-            self._access_until = 0.0
-        if not account_id:
+    def sign_out(self, account_id):
+        """Sign out account_id silently in the Windows broker.
+
+        Always names the account: the in-memory session is dropped only when it belongs
+        to that account, so a Sign out queued behind a switch never signs out the account
+        being switched to.
+        """
+        if not _is_id(account_id):
             return
+        with self._lock:
+            if account_id == self._account_id:
+                self._gen += 1
+                self._account_id = None
+                self._username = None
+                self._access_token = None
+                self._access_until = 0.0
+            self._removed.add(account_id)
         try:
             self._ensure_pii_off()
             corr_id = _correlation_id()
             account = _read_account(account_id, corr_id)
             if account is None or account is _UNAVAILABLE:
-                return
-            cb = pymsalruntime.CallbackData()
-            pymsalruntime.signout_silently(
-                config.CLIENT_ID,
-                corr_id,
-                account,
-                lambda res, data=cb: data.complete(res),
-            )
-            cb.signal.wait(_SILENT_TIMEOUT_SEC)
+                return  # offline: accounts() retries once the broker lists it again
+            _broker_sign_out(account, corr_id)
         except Exception as exc:
             log.record(type(exc).__name__)
 
@@ -207,6 +281,8 @@ class Auth:
         with self._lock:
             if gen != self._gen:
                 return None
+            if account_id and account_id != self._account_id:
+                self._username = None  # never show the previous account's name
             if account_id:
                 self._account_id = account_id
             if username:
@@ -282,6 +358,31 @@ def _extract_username(account, result):
                 if isinstance(value, str) and value.strip():
                     return value
     return None
+
+
+def _broker_sign_out(account, corr_id):
+    try:
+        cb = pymsalruntime.CallbackData()
+        pymsalruntime.signout_silently(
+            config.CLIENT_ID,
+            corr_id,
+            account,
+            lambda res, data=cb: data.complete(res),
+        )
+        cb.signal.wait(_SILENT_TIMEOUT_SEC)
+    except Exception as exc:
+        log.record(type(exc).__name__)
+
+
+def _is_id(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _clean_name(name):
+    if not isinstance(name, str):
+        return None
+    cleaned = " ".join(name.split())
+    return cleaned[:80] if cleaned else None
 
 
 def _correlation_id():

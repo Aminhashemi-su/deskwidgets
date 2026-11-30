@@ -45,7 +45,6 @@ class App:
         self._widget_hidden = {}
         self._widget_day = date.today()
         self._widget_out = False
-        self._auth = Auth()
         self._graph = Graph()
         self._google = GoogleCal(self._graph.session)
         self._google_view = None
@@ -62,6 +61,17 @@ class App:
         self._stacked = saved.stacked
         self._list_id = saved.list_id
         self._task_order = dict(saved.task_order)
+        # Broker id of the account the cards show (no name or email), and each account's
+        # To Do list.
+        self._account_id = saved.account_id
+        self._account_lists = dict(saved.account_lists)
+        # [(account_id, name)] for the menu. Names live in memory only.
+        self._accounts = ()
+        self._accounts_version = 0  # bumped by Sign out: older account lists are dropped
+        self._next_account = None  # account a Sign out is switching to (saved meanwhile)
+        self._switching = False  # a switch load has not finished yet
+        self._graph_account = None  # whose calendar and To Do lists Graph has cached (worker)
+        self._auth = Auth(saved.account_id)
         self._calendar_shown = saved.show_calendar
         self._todo_shown = saved.show_todo
         restored_cards = False
@@ -178,6 +188,8 @@ class App:
         self._todo.set_actions(
             self.refresh_tasks, self.sign_out, self._set_startup, self._set_glass, self._stack_cards
         )
+        for card in (self._calendar, self._todo):
+            card.set_account_actions(self.add_account, self.switch_account)
         self._sync_stack_menu()
         self._apply_glass()
         self._calendar.bind("<FocusIn>", lambda event: self._on_focus("calendar", event))
@@ -386,15 +398,119 @@ class App:
         winapi.trim_working_set()
 
     def sign_in(self, card):
+        """Opens the Windows account picker, so any account can be chosen."""
         self._load("interactive", clear=True, hwnd=card.hwnd, with_tasks=True)
 
+    def add_account(self):
+        """Menu "Add account...": the account picker; the chosen account becomes active."""
+        if self._exiting:
+            return
+        if not self._signed_in:
+            self.sign_in(self._calendar)
+            return
+        self._todo.commit_pending_delete()
+        self._cancel_refresh()
+        self._load("add", clear=True, hwnd=self._calendar.hwnd, with_tasks=True)
+
+    def switch_account(self, account_id):
+        """Show another signed-in account. Task writes already queued finish first:
+        the worker runs jobs in order."""
+        if self._exiting or not account_id:
+            return
+        if account_id == self._account_id and not self._switching:
+            return
+        if not any(known == account_id for known, _name in self._accounts):
+            return
+        self._todo.commit_pending_delete()
+        self._start_switch(account_id)
+
     def sign_out(self):
-        """Forget the account. A restart stays signed out until Sign in is clicked."""
+        """Sign out the active account. Another signed-in account takes over; with none
+        left, a restart stays signed out until Sign in is clicked."""
+        gone = self._account_id
+        if not gone and self._signed_in and self._accounts:
+            # A switch after the last Sign out is still running: a second click must not
+            # sign out the account being switched to.
+            return
+        # A delete in its undo window is sent while the account can still write.
+        self._todo.commit_pending_delete()
+        remaining = tuple((a, n) for a, n in self._accounts if a != gone)
+        if gone:
+            self._account_lists.pop(gone, None)
+            # The account shown, not whatever the worker has active when the job runs
+            # (a switch or Add account may be queued ahead of it).
+            self._worker.submit(lambda: self._auth.sign_out(gone), lambda _value, _error: None)
+        self._account_id = None
+        self._list_id = None  # the signed-out account's list; the next account loads its own
+        self._accounts = remaining
+        self._accounts_version += 1
+        self._push_accounts()
+        if remaining:
+            # Saved before the switch finishes: a restart in between resumes with that
+            # account rather than the Windows default one.
+            self._next_account = remaining[0][0]
+            self._save()
+            # Queued after the broker sign-out, so it runs once that finished.
+            self._start_switch(remaining[0][0])
+            return
         self._show_signed_out()
         self._signed_out = True
+        self._next_account = None
         self._task_order.clear()
         self._save()
-        self._worker.submit(self._auth.sign_out, lambda _value, _error: None)
+
+    def _start_switch(self, account_id):
+        self._clear_account_view()
+        self._switching = True
+        # No name until the account's load says whose data is shown.
+        self._calendar.set_session(True, None)
+        self._todo.set_session(True, None)
+        self._publish_widgets()
+        self._load("switch", clear=True, hwnd=self._calendar.hwnd, with_tasks=True, account=account_id)
+
+    def _push_accounts(self):
+        for card in (self._calendar, self._todo):
+            card.set_accounts(self._accounts, self._account_id)
+
+    def _refresh_accounts(self):
+        """Ask the broker which accounts this app can use (menu list), and forget the
+        To Do list of accounts the broker no longer has."""
+        version = self._accounts_version
+
+        def done(value, error):
+            if error or self._exiting or not isinstance(value, list):
+                return
+            if version != self._accounts_version:
+                return  # a Sign out happened meanwhile: this list may still include it
+            if self._signed_out or not self._signed_in:
+                return
+            self._accounts = tuple(value)
+            self._push_accounts()
+            known = {account_id for account_id, _name in value}
+            stale = [account_id for account_id in self._account_lists if account_id not in known]
+            for account_id in stale:
+                del self._account_lists[account_id]
+            if stale:
+                self._save()
+
+        self._worker.submit(self._auth.accounts, done)
+
+    def _adopt_account(self, account_id, list_id):
+        """The cards now show account_id with To Do list list_id (None: its default list).
+        Keeps the previous account's list for when it is shown again. Returns True when
+        the account changed."""
+        if not account_id or account_id == self._account_id:
+            return False
+        if self._account_id and self._list_id:
+            self._account_lists[self._account_id] = self._list_id
+        self._account_id = account_id
+        self._next_account = None
+        self._list_id = list_id
+        self._forget_shown()
+        if not any(a == account_id for a, _n in self._accounts):
+            self._accounts = self._accounts + ((account_id, None),)
+        self._save()
+        return True
 
     def refresh_calendar(self):
         if self._exiting or not self._signed_in:
@@ -580,9 +696,16 @@ class App:
         self._todo.show_loading(True)
         self._load("refresh", clear=True, hwnd=self._todo.hwnd, with_tasks=True, tasks_only=True)
 
-    def _load(self, mode, clear, hwnd, with_tasks=False, tasks_only=False, background=False):
+    def _load(
+        self, mode, clear, hwnd, with_tasks=False, tasks_only=False, background=False, account=None
+    ):
+        """mode: startup, refresh, interactive (Sign in), add (Add account... while signed
+        in; cancelling keeps the current account) or switch (to the known account)."""
         if self._exiting:
             return
+        shown_account = self._account_id
+        account_lists = dict(self._account_lists)
+        shown_list = self._list_id
         do_cal = not tasks_only
         do_tasks = bool(with_tasks or tasks_only)
         if background:
@@ -609,7 +732,8 @@ class App:
             task_gen = self._task_gen
             self._task_busy = True
             self._task_at = time.monotonic()
-        if mode == "interactive":
+        picker = mode in ("interactive", "add")
+        if picker:
             self._calendar.show_signing_in()
             self._todo.show_signing_in()
         else:
@@ -619,14 +743,35 @@ class App:
                 self._todo.show_loading(clear)
 
         def work():
-            if mode == "interactive":
+            if picker:
                 token = self._auth.interactive_token(hwnd)
             elif mode == "startup":
                 token = self._auth.startup_token(hwnd)
+            elif mode == "switch":
+                token = self._auth.switch_to(account)
+                if not token and shown_account and not self._auth.last_failure_transient():
+                    # The other account needs a password again: stay on the working one.
+                    self._auth.switch_to(shown_account)
+                    return ("keep",)
             else:
                 token = self._auth.silent_token()
+            if not token and mode == "add":
+                # Picker cancelled or failed: the current account is still signed in.
+                return ("keep",)
+            account_now = self._auth.account_id()
+            if account_now != self._graph_account:
+                # Never reuse another account's cached calendar or To Do lists.
+                self._graph.clear_cache()
+                self._graph_account = account_now
+            new_account = account_now != shown_account
+            list_id = shown_list
+            if new_account:
+                # With no account shown yet (an older state.json has no account id), the
+                # saved list is this account's. None opens the account's default list.
+                fallback = shown_list if shown_account is None else None
+                list_id = account_lists.get(account_now, fallback)
             if not token:
-                if mode != "interactive" and self._auth.last_failure_transient():
+                if not picker and self._auth.last_failure_transient():
                     log.record("auth_retry")
                     return ("retry",)
                 if mode == "refresh":
@@ -647,7 +792,9 @@ class App:
                         log.record("auth")
                     return ("out",)
                 cal = pulled
-                if pulled[0] == "ok" and pulled[1] is not None and self._google.refresh:
+                # Early partial results are skipped for a new account: done() must first
+                # switch the remembered To Do list over to it.
+                if pulled[0] == "ok" and pulled[1] is not None and self._google.refresh and not new_account:
                     # Show Outlook events right away instead of sitting on "Loading..." while Google fetches.
                     self._worker.post(
                         lambda _v, _e, g=cal_gen, n=name, ld=pulled[1], b=cal_bounds: self._show_partial_outlook(
@@ -656,7 +803,7 @@ class App:
                     )
             tasks = None
             if do_tasks:
-                task_load, task_status, task_retry = self._task_pull(token)
+                task_load, task_status, task_retry = self._task_pull(token, list_id)
                 if task_status == 401:
                     if self._auth.last_failure_transient():
                         log.record("auth_retry")
@@ -665,7 +812,7 @@ class App:
                         log.record("auth")
                     return ("out",)
                 tasks = (task_load, task_status, task_retry)
-                if do_cal and self._google.refresh:
+                if do_cal and self._google.refresh and not new_account:
                     # Google comes next and can be slow: show the tasks now, not after it.
                     self._worker.post(
                         lambda _v, _e, g=task_gen, found=tasks: self._show_early_tasks(g, found)
@@ -676,7 +823,7 @@ class App:
                 except Exception:
                     log.record("google_error", 0)
                     google = Fetch("error")
-            return ("in", name, cal, tasks, google)
+            return ("in", name, cal, tasks, google, account_now, list_id)
 
         g_gen = self._g_gen
 
@@ -686,14 +833,21 @@ class App:
             current_cal, current_task = self._load_current(do_cal, cal_gen, do_tasks, task_gen)
             if not current_cal and not current_task:
                 return
+            self._switching = False
             if error:
                 # The worker already logged the error with its location.
                 if current_cal:
                     self._finish_calendar(cal_gen, "err", None, clear, 0, None)
                 if current_task:
                     self._finish_tasks(task_gen, None, 0, None)
-                if mode == "interactive":
+                if picker:
                     self._raise_briefly(focus=True)
+                return
+            if value and value[0] == "keep":
+                # Add account cancelled, or a switch failed: reload the account still in use.
+                self._cal_busy = self._task_busy = False
+                self._load("refresh", clear=True, hwnd=self._calendar.hwnd, with_tasks=True)
+                self._raise_briefly(focus=True)
                 return
             if value and value[0] == "retry":
                 # Temporary sign-in failure: stay signed in and back off like any load error.
@@ -710,17 +864,28 @@ class App:
                 if current_task:
                     self._task_busy = False
                 self._show_signed_out()
-                if mode == "interactive":
+                if mode == "switch" and not self._account_id:
+                    # The account left after Sign out can't sign in silently. Stay signed
+                    # out across a restart instead of falling back to the Windows default.
+                    self._signed_out = True
+                    self._next_account = None
+                    self._save()
+                if picker:
                     self._raise_briefly(focus=True)
                 return
-            _tag, name, cal, tasks, google = value
+            _tag, name, cal, tasks, google, account_now, list_id = value
             was_out = self._signed_out
             self._signed_in = True
             self._signed_out = False
+            adopted = self._adopt_account(account_now, list_id)
             self._calendar.set_session(True, name)
             self._todo.set_session(True, name)
-            if was_out:
+            if adopted:
+                self._push_accounts()  # the menu's check mark follows at once
+            if was_out and not adopted:
                 self._save()
+            if adopted or mode != "refresh":
+                self._refresh_accounts()
             if current_cal:
                 if g_gen == self._g_gen:
                     self._google_view = next_google(self._google_view, google, clear)
@@ -738,7 +903,13 @@ class App:
             if current_task and tasks is not None and self._early_tasks_gen != task_gen:
                 task_load, status, retry = tasks
                 self._finish_tasks(task_gen, task_load, status, retry)
-            if mode == "interactive":
+            if adopted and not (do_cal and do_tasks):
+                # The account changed under a partial load: reload the other card too.
+                self._load(
+                    "refresh", clear=True, hwnd=self._calendar.hwnd,
+                    with_tasks=not do_tasks, tasks_only=not do_tasks,
+                )
+            if picker:
                 self._raise_briefly(focus=True)
 
         self._worker.submit(work, done)
@@ -803,14 +974,14 @@ class App:
             self._task_order.pop(list_id, None)
         self._save()
 
-    def _task_pull(self, token):
-        loaded, status = self._graph.load_tasks(token, self._list_id, reuse_list=True)
+    def _task_pull(self, token, list_id):
+        loaded, status = self._graph.load_tasks(token, list_id, reuse_list=True)
         retry = getattr(self._graph, "retry_after", None)
         if status == 401:
             token = self._auth.silent_token(force_refresh=True)
             if not token:
                 return None, 401, retry
-            loaded, status = self._graph.load_tasks(token, self._list_id, reuse_list=True)
+            loaded, status = self._graph.load_tasks(token, list_id, reuse_list=True)
             retry = getattr(self._graph, "retry_after", None)
         return loaded, status, retry
 
@@ -1072,29 +1243,39 @@ class App:
 
     def _show_signed_out(self):
         # An in-flight load must not finish and sign the cards back in.
-        self._cal_gen += 1
-        self._task_gen += 1
+        self._clear_account_view()
         self._signed_in = False
-        self._cal_busy = False
-        self._task_busy = False
-        self._have = False
-        self._cal_range = None
-        if hasattr(self, "_cal_cache"):
-            self._cal_cache.clear()
-        if hasattr(self, "_graph"):
-            self._graph.clear_cache()
-        if hasattr(self, "_google"):
-            self._google.clear_cache()
-        self._tasks_ok = False
-        self._cancel_refresh()
         self._calendar.set_session(False, None)
         self._todo.set_session(False, None)
         self._calendar.show_signed_out()
         self._todo.show_signed_out()
-        self._widget_events = None
-        self._widget_tasks = None
         self._widget_out = True
         self._publish_widgets()
+
+    def _clear_account_view(self):
+        """Drop everything shown for the current account (sign-out or account switch).
+        In-flight loads become stale, so they never paint the old account's data."""
+        self._cal_gen += 1
+        self._task_gen += 1
+        self._cal_busy = False
+        self._task_busy = False
+        if hasattr(self, "_graph"):
+            self._graph.clear_cache()
+        if hasattr(self, "_google"):
+            self._google.clear_cache()
+        self._cancel_refresh()
+        self._forget_shown()
+
+    def _forget_shown(self):
+        """Nothing shown belongs to the next account: if its first load fails, the cards
+        show an error rather than this data "offline", and the Widgets board drops it."""
+        self._have = False
+        self._tasks_ok = False
+        self._cal_range = None
+        if hasattr(self, "_cal_cache"):
+            self._cal_cache.clear()
+        self._widget_events = None
+        self._widget_tasks = None
 
     def _on_focus(self, which, event):
         if not self._ready or self._exiting or not self._signed_in:
@@ -1593,6 +1774,11 @@ class App:
             self.exit()
 
     def _save(self):
+        account_lists = dict(self._account_lists)
+        if self._account_id and self._list_id:
+            account_lists[self._account_id] = self._list_id
+        # While Sign out switches to the next account, that account is the one to resume.
+        saved_account = self._account_id or self._next_account
         try:
             state.save(
                 self._state_path,
@@ -1608,6 +1794,8 @@ class App:
                     layout=self._layout,
                     glass=self._glass,
                     task_order=self._task_order,
+                    account_id=saved_account,
+                    account_lists=account_lists,
                 ),
             )
         except OSError:

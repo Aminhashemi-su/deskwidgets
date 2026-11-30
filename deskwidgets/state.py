@@ -1,5 +1,7 @@
 """state.json: hidden calendar ids, which cards are open, where they sit,
-the calendar layout, glass on or off, and whether the user signed out.
+the calendar layout, glass on or off, whether the user signed out, the active
+account's broker id (a stable pseudonymous id, like the list ids), and the To Do
+list picked for each account.
 
 Names, emails, subjects, titles and tokens are never written. A missing or
 corrupt file means the defaults. The write is atomic: a temp file, then replace.
@@ -32,6 +34,8 @@ class State:
         layout="upnext",
         glass=True,
         task_order=None,
+        account_id=None,
+        account_lists=None,
     ):
         self.hidden_calendars = tuple(hidden_calendars)
         self.list_id = list_id
@@ -44,6 +48,8 @@ class State:
         self.layout = layout if layout in LAYOUTS else "upnext"
         self.glass = bool(glass)
         self.task_order = _task_order(task_order)
+        self.account_id = _text(account_id)
+        self.account_lists = _account_lists(account_lists)
 
 
 def defaults():
@@ -70,6 +76,8 @@ def load(file):
         raw.get("layout") if raw.get("layout") in LAYOUTS else "upnext",
         _flag(raw.get("glass")),
         _task_order(raw.get("task_order")),
+        _text(raw.get("account_id")),
+        _account_lists(raw.get("account_lists")),
     )
 
 
@@ -90,6 +98,8 @@ def save(file, state):
         "layout": state.layout if state.layout in LAYOUTS else "upnext",
         "glass": bool(state.glass),
         "task_order": {lid: list(ids) for lid, ids in order.items()},
+        "account_id": _text(getattr(state, "account_id", None)),
+        "account_lists": _account_lists(getattr(state, "account_lists", None)),
     }
     temporary = file + ".tmp"
     with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
@@ -124,6 +134,17 @@ def _task_order(value):
         if kept:
             cleaned[list_id] = kept
     return cleaned
+
+
+def _account_lists(value):
+    """Map of broker account id -> To Do list id. Never stores names or emails."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        account: list_id
+        for account, list_id in value.items()
+        if isinstance(account, str) and account and isinstance(list_id, str) and list_id
+    }
 
 
 def _text(value):

@@ -72,8 +72,12 @@ class StateTests(unittest.TestCase):
                     "layout",
                     "glass",
                     "task_order",
+                    "account_id",
+                    "account_lists",
                 },
             )
+            self.assertIsNone(raw["account_id"])
+            self.assertEqual(raw["account_lists"], {})
             self.assertIs(raw["glass"], True)
             self.assertEqual(raw["layout"], "upnext")
             self.assertEqual(raw["task_order"], {})
@@ -93,6 +97,24 @@ class StateTests(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump({"task_order": ["not-a-dict"]}, handle)
             self.assertEqual(load(path).task_order, {})
+
+    def test_active_account_and_per_account_lists_round_trip_and_sanitize(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            save(path, State(account_id="acc-1", account_lists={"acc-1": "L1", "acc-2": "L2"}))
+            loaded = load(path)
+            self.assertEqual(loaded.account_id, "acc-1")
+            self.assertEqual(loaded.account_lists, {"acc-1": "L1", "acc-2": "L2"})
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {"account_id": 7, "account_lists": {"a": "", "": "L", "b": 3, "c": "L3"}}, handle
+                )
+            loaded = load(path)
+            self.assertIsNone(loaded.account_id)
+            self.assertEqual(loaded.account_lists, {"c": "L3"})
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"account_lists": ["nope"]}, handle)
+            self.assertEqual(load(path).account_lists, {})
 
     def test_glass_round_trips_and_a_missing_or_bad_key_means_on(self):
         with tempfile.TemporaryDirectory() as folder:

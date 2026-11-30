@@ -188,46 +188,33 @@ class DirectAuthTests(unittest.TestCase):
                 self.assertEqual(acquire_mock.call_count, 1)
                 params_spy.assert_called_once_with(renew_token="tok-1")
 
-            client.sign_out()
+            client.sign_out("acc-1")
             self.assertEqual(len(signed_out), 1)
             self.assertIsNone(client.account_name())
             self.assertIsNone(client.silent_token())
 
-    def test_interactive_falls_back_only_on_recoverable_broker_status(self):
-        fake_account = _FakeAccount("acc-2", "me@outlook.com")
-        err_interact = _FakeError(pymsalruntime.Response_Status.Status_InteractionRequired)
-        err_offline = _FakeError(pymsalruntime.Response_Status.Status_NoNetwork)
+    def test_interactive_always_opens_the_account_picker(self):
+        """Regression: Sign in after Sign out signed straight back in with the Windows
+        default account because a silent sign-in ran before the picker."""
+        fake_account = _FakeAccount("acc-2", "me@example.com")
         ok_result = _FakeResult(token="tok-ui", expiry=int(time.time()) + 3600, account=fake_account)
+        hints = []
+
+        def picker(hwnd, _p, _c, hint, cb):
+            hints.append((hwnd, hint))
+            cb(ok_result)
 
         with (
             mock.patch.object(pymsalruntime, "set_is_pii_enabled"),
             mock.patch.object(
-                pymsalruntime,
-                "signin_silently",
-                side_effect=lambda _p, _c, cb: cb(_FakeResult(error=err_offline)),
+                pymsalruntime, "signin_silently", side_effect=AssertionError("silent sign-in")
             ),
-            mock.patch.object(
-                pymsalruntime,
-                "signin_interactively",
-                side_effect=AssertionError("should not open picker offline"),
-            ),
+            mock.patch.object(pymsalruntime, "signin_interactively", side_effect=picker),
         ):
-            self.assertIsNone(auth.Auth().interactive_token(99))
-
-        with (
-            mock.patch.object(pymsalruntime, "set_is_pii_enabled"),
-            mock.patch.object(
-                pymsalruntime,
-                "signin_silently",
-                side_effect=lambda _p, _c, cb: cb(_FakeResult(error=err_interact)),
-            ),
-            mock.patch.object(
-                pymsalruntime,
-                "signin_interactively",
-                side_effect=lambda hwnd, _p, _c, _h, cb: cb(ok_result),
-            ),
-        ):
-            self.assertEqual(auth.Auth().interactive_token(99), "tok-ui")
+            client = auth.Auth()
+            self.assertEqual(client.interactive_token(99), "tok-ui")
+            self.assertEqual(hints, [(99, None)])
+            self.assertEqual(client.account_id(), "acc-2")
 
     def test_correlation_id_is_valid_uuid4(self):
         cid = auth._correlation_id()
@@ -259,7 +246,7 @@ class DirectAuthTests(unittest.TestCase):
 
             # A stale broker result from before sign_out() must be ignored.
             old_gen = client._gen
-            client.sign_out()
+            client.sign_out("acc-3")
             self.assertIsNone(client._accept(ok_res, old_gen))
             self.assertIsNone(client._access_token)
             signout.assert_called_once()
