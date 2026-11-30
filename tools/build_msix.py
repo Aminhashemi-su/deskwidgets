@@ -7,6 +7,7 @@ Microsoft Store signs the MSIX during certification.
 
 import compileall
 import glob
+import hashlib
 import json
 import os
 import py_compile
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_SRC = ROOT / "packaging" / "msix" / "AppxManifest.xml"
 DIST_DIR = ROOT / "dist"
 STAGE_DIR = DIST_DIR / "msix_stage"
+DEV = False
 
 # Standard-library packages and modules the app never imports (keeps the MSIX small).
 # The smoke tests below import everything the app needs from the trimmed runtime.
@@ -56,6 +58,12 @@ _SKIP_DLLS = frozenset({
     "_zstd.pyd", "_remote_debugging.pyd", "winsound.pyd", "_uuid.pyd", "_zoneinfo.pyd",
     "python.cat",
 })
+
+# Local test build: its own identity and COM class, so it installs beside the Store copy.
+DEV_NAME_SUFFIX = ".Dev"
+DEV_CLASS_ID = "86e89e67-4b7f-4cd4-aa13-1ec3e87d451e"
+# Windows App Runtime 1.8 (8000.994.2142.0) Microsoft.Windows.Widgets.winmd.
+WIDGETS_WINMD_SHA256 = "08f4676e4440e48f4a46567e802c59f09aa8f7b7d64a0b7a71a60a888befc382"
 
 _MSIX_MANIFEST_ASSETS = (
     "StoreLogo.png",
@@ -177,6 +185,8 @@ def stage(site_packages_src: Path):
 
     # 1. Manifest
     shutil.copy2(MANIFEST_SRC, STAGE_DIR / "AppxManifest.xml")
+    if DEV:
+        dev_manifest(STAGE_DIR / "AppxManifest.xml")
 
     # 2. MSIX visual assets
     msix_assets_src = ROOT / "assets" / "msix"
@@ -187,6 +197,16 @@ def stage(site_packages_src: Path):
         if not src.is_file():
             raise FileNotFoundError(f"Missing {src}; run tools/make_msix_assets.py first")
         shutil.copy2(src, msix_assets_dst / name)
+
+    # 2b. Widgets board icon and picker screenshots, plus the interface metadata the
+    # manifest's proxyStub entry points at (from the MIT-licensed Windows App SDK).
+    shutil.copytree(ROOT / "assets" / "widgets", STAGE_DIR / "assets" / "widgets")
+    winmd = MANIFEST_SRC.parent / "Microsoft.Windows.Widgets.winmd"
+    digest = hashlib.sha256(winmd.read_bytes()).hexdigest()
+    if digest != WIDGETS_WINMD_SHA256:
+        raise RuntimeError(f"{winmd} changed (sha256 {digest}); review it and update the pin")
+    shutil.copy2(winmd, STAGE_DIR / winmd.name)
+    shutil.copy2(MANIFEST_SRC.parent / "ThirdPartyNotices.txt", STAGE_DIR / "ThirdPartyNotices.txt")
 
     # 3. Python 3.14 runtime + pymsalruntime (v1: Outlook + To Do only)
     py_base = Path(sys.base_prefix)
@@ -209,6 +229,28 @@ def stage(site_packages_src: Path):
 
     # 5. Resolve `pythonw.exe -m deskwidgets` from any working directory (e.g. System32)
     (dst_site / "deskwidgets.pth").write_text("..\\..\\..\\app\n", encoding="utf-8")
+
+
+def dev_manifest(path: Path):
+    """Give the staged manifest a dev identity: name, display names, and COM class id.
+
+    Every replacement must hit an exact count, so a manifest edit can never silently
+    ship a dev build that collides with the Store install.
+    """
+    text = path.read_text(encoding="utf-8")
+    store_name = 'Name="Norvan.DeskLiteWidgetsCalendarToDoforOutlook"'
+    store_class = "992b402b-4e3e-4471-8ff5-6165ad638fac"
+    for old, new, count in (
+        (store_name, store_name[:-1] + DEV_NAME_SUFFIX + '"', 1),
+        (store_class, DEV_CLASS_ID, 2),
+        ('DisplayName="Desk Lite"', 'DisplayName="Desk Lite (Dev)"', 1),
+        ("<DisplayName>Desk Lite Widgets", "<DisplayName>Desk Lite Widgets (Dev)", 1),
+    ):
+        found = text.count(old)
+        if found != count:
+            raise RuntimeError(f"dev manifest: expected {count} x {old!r}, found {found}")
+        text = text.replace(old, new)
+    path.write_text(text, encoding="utf-8")
 
 
 def _bundle_google_client(target: Path):
@@ -238,7 +280,7 @@ _SMOKE_CODE = """
 import codecs, email.utils, hashlib, json, os, sys, traceback, urllib.parse
 import tkinter, pymsalruntime
 import deskwidgets.app, deskwidgets.auth, deskwidgets.graph, deskwidgets.googlecal
-import deskwidgets.log, deskwidgets.tray, deskwidgets.winapi
+import deskwidgets.log, deskwidgets.tray, deskwidgets.winapi, deskwidgets.widgethost, deskwidgets.widgetview
 r = tkinter.Tk(); r.withdraw(); r.destroy()
 assert deskwidgets.winapi._msix_startup_enabled() is False
 p = deskwidgets.winapi.icon_path()
@@ -359,9 +401,21 @@ def _find_site_packages():
     )
 
 
-def main():
+def main(argv=None):
+    import argparse
     import tempfile
 
+    global DEV, STAGE_DIR
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--dev",
+        action="store_true",
+        help="stage a side-by-side test copy (own identity) and skip packing",
+    )
+    args = parser.parse_args(argv)
+    DEV = args.dev
+    if DEV:
+        STAGE_DIR = DIST_DIR / "msix_stage_dev"
     site_src = _find_site_packages()
     with tempfile.TemporaryDirectory() as tmp_site:
         if STAGE_DIR in site_src.parents:
@@ -377,6 +431,10 @@ def main():
     smoke_test("python.exe", check_pyc=True)
     smoke_test("pythonw.exe", check_pyc=True)  # the executable the package actually launches
     (STAGE_DIR / "python" / "python.exe").unlink()
+    if DEV:
+        print("Dev copy staged. Register it (Developer Mode) with:")
+        print(f'  Add-AppxPackage -Register "{STAGE_DIR / "AppxManifest.xml"}"')
+        return
     makeappx = find_makeappx()
     if not makeappx:
         print("MakeAppx.exe not found yet; staging complete at", STAGE_DIR)

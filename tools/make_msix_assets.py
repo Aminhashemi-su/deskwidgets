@@ -14,6 +14,13 @@ MSIX_ASSETS = (
     ("StoreListingLogo300.png", 300, 300, 220),
 )
 
+# Widgets board icon. The picker screenshots start as icon placeholders and are replaced
+# by real captures of the widgets (same names, 300 x 304).
+WIDGET_ICON = ("Icon.png", 64, 64, 56)
+WIDGET_SCREENSHOTS = tuple(
+    f"{kind}{mode}.png" for kind in ("Agenda", "Todo", "Month") for mode in ("Light", "Dark")
+)
+
 
 def _chunk(kind, data):
     body = kind + data
@@ -60,6 +67,10 @@ def assets_dir():
     return os.path.join(root, "assets", "msix")
 
 
+def widgets_dir():
+    return os.path.join(os.path.dirname(assets_dir()), "widgets")
+
+
 def main():
     out = assets_dir()
     os.makedirs(out, exist_ok=True)
@@ -67,6 +78,16 @@ def main():
         pixels = center_icon(width, height, icon_size)
         write_png(os.path.join(out, name), width, height, pixels)
         print(f"wrote {name} ({width}x{height})")
+    widgets = widgets_dir()
+    name, width, height, icon_size = WIDGET_ICON
+    write_png(os.path.join(widgets, name), width, height, center_icon(width, height, icon_size))
+    print(f"wrote widgets/{name} ({width}x{height})")
+    for name in WIDGET_SCREENSHOTS:
+        path = os.path.join(widgets, name)
+        if os.path.exists(path):
+            continue  # a real capture; keep it
+        write_png(path, 300, 304, center_icon(300, 304, 96))
+        print(f"wrote widgets/{name} placeholder")
 
 
 if __name__ == "__main__":

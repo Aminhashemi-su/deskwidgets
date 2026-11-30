@@ -29,6 +29,7 @@ The simple, phone-style widgets for Outlook, Google Calendar and Microsoft To Do
 
 - **Calendar:** shows your personal Outlook calendars, plus optional read-only Google calendars. Switch instantly between **Up Next** (today and upcoming days) and **Month** layouts, with colour-coded calendars, ISO week numbers, live `Now` indicator, and calendar filtering.
 - **To Do:** shows one Microsoft To Do list at a time. Add, rename, mark important, drag to reorder (or right-click to move/reset order), complete with a 2-second undo window, and delete with a 5-second undo bar.
+- **Windows Widgets board:** add **Agenda**, **Month** and **To Do** widgets to the Widgets board (Win+W). Each leads with what's next — your next event in its calendar colour, or your top task — and you can tick tasks off right there. The board talks to the same running app, so there's no second sign-in; if the app isn't running, Windows starts it in the background and it quits again after 10 idle minutes.
 - **Fits into Windows 11:** follows the Windows light or dark theme automatically, offers optional translucent Glass mode, stays on the desktop after Win+D, supports Pin on top and one-click card stacking, and runs quietly from the system tray with no taskbar button.
 - **Light:** about 25 MB of private memory, cards on screen in well under a second, and 0% CPU while idle.
 
@@ -41,6 +42,7 @@ The app is built in plain Python 3.14 with `tkinter`, `ctypes`, WinHTTP, and Mic
 - Outlook calendars are read-only (`Calendars.Read`). To Do uses `Tasks.ReadWrite` so you can edit tasks.
 - Microsoft sign-in goes through the Windows Account Manager (WAM) broker; no Microsoft tokens are written to disk.
 - Optional Google Calendar access is strictly read-only (`calendar.readonly`). Sign-in uses your system browser with PKCE and a one-time loopback redirect on `127.0.0.1` (no OAuth libraries), and the refresh token is encrypted for your Windows user via DPAPI.
+- If you add Desk Lite widgets to the Windows Widgets board, the event and task titles they show are handed to Windows' own widget host on your PC, which may keep the last card it drew. Widget actions only work on items the widget is showing, and are refused while your PC is locked.
 - Nothing is sent anywhere except Microsoft (and Google when configured). Event titles, task titles, and Microsoft account details are never written to disk; `state.json` stores only window layout/preferences and calendar/task IDs.
 
 Full policy: [aminhashemi.com/deskwidgets/privacy](https://aminhashemi.com/deskwidgets/privacy)
@@ -96,6 +98,19 @@ The Store MSIX manifest and asset/packaging scripts live under `packaging/msix/`
 ```
 
 This stages an isolated self-contained Python 3.14 + `tkinter` + `pymsalruntime` bundle, runs a clean-environment smoke test from `C:\Windows\System32`, strips temporary files/bytecode, and outputs `dist\DeskLiteWidgets-<version>-x64.msix`.
+
+The package depends on Microsoft's **Windows App Runtime 1.8** framework (the Store installs it automatically) for the Widgets board. `packaging/msix/Microsoft.Windows.Widgets.winmd` is interface metadata from the MIT-licensed Windows App SDK; the manifest points Windows' built-in marshaler at it so the board can call the widget provider. The build checks its SHA-256.
+
+### Testing the widgets locally
+
+With **Developer Mode** on, stage a side-by-side copy that has its own identity, so it never touches an installed Store copy:
+
+```powershell
+.venv\Scripts\python.exe -m tools.build_msix --dev
+Add-AppxPackage -Register dist\msix_stage_dev\AppxManifest.xml
+```
+
+Quit any running Store copy first (both share the single-instance lock), then open the Widgets board and add **Desk Lite (Dev)** widgets. After a manifest change, remove the dev package (`Get-AppxPackage *DeskLite*.Dev | Remove-AppxPackage`) before registering again.
 
 ## Tests
 

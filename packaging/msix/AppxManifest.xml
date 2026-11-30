@@ -5,12 +5,14 @@
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap10 desktop rescap">
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  IgnorableNamespaces="uap uap10 desktop rescap uap3 com">
 
   <Identity
     Name="Norvan.DeskLiteWidgetsCalendarToDoforOutlook"
     Publisher="CN=2C5DF327-6FDB-47FF-81EB-53A58EFCD1F3"
-    Version="1.0.5.0"
+    Version="1.0.6.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
@@ -24,6 +26,10 @@
       Name="Windows.Desktop"
       MinVersion="10.0.19041.0"
       MaxVersionTested="10.0.26100.0" />
+    <PackageDependency
+      Name="Microsoft.WindowsAppRuntime.1.8"
+      MinVersion="8000.994.2142.0"
+      Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
   </Dependencies>
 
   <Resources>
@@ -57,6 +63,114 @@
             Enabled="false"
             DisplayName="Desk Lite Widgets" />
         </desktop:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:ExeServer
+              Executable="python\pythonw.exe"
+              Arguments="-B -I -m deskwidgets --widget-provider"
+              DisplayName="Desk Lite Widgets">
+              <com:Class Id="992b402b-4e3e-4471-8ff5-6165ad638fac" DisplayName="Desk Lite Widgets provider" />
+            </com:ExeServer>
+          </com:ComServer>
+        </com:Extension>
+        <uap3:Extension Category="windows.appExtension">
+          <uap3:AppExtension
+            Name="com.microsoft.windows.widgets"
+            DisplayName="Desk Lite"
+            Id="DeskLiteWidgets"
+            PublicFolder="assets\widgets">
+            <uap3:Properties>
+              <WidgetProvider>
+                <ProviderIcons>
+                  <Icon Path="assets\widgets\Icon.png" />
+                </ProviderIcons>
+                <Activation>
+                  <CreateInstance ClassId="992b402b-4e3e-4471-8ff5-6165ad638fac" />
+                </Activation>
+                <Definitions>
+                  <Definition
+                    Id="agenda"
+                    DisplayName="Agenda"
+                    Description="Your next events from Outlook and Google Calendar."
+                    IsCustomizable="false">
+                    <Capabilities>
+                      <Capability><Size Name="small" /></Capability>
+                      <Capability><Size Name="medium" /></Capability>
+                      <Capability><Size Name="large" /></Capability>
+                    </Capabilities>
+                    <ThemeResources>
+                      <Icons><Icon Path="assets\widgets\Icon.png" /></Icons>
+                      <Screenshots>
+                        <Screenshot Path="assets\widgets\AgendaLight.png" DisplayAltText="Agenda widget" />
+                      </Screenshots>
+                      <DarkMode>
+                        <Screenshots>
+                          <Screenshot Path="assets\widgets\AgendaDark.png" DisplayAltText="Agenda widget" />
+                        </Screenshots>
+                      </DarkMode>
+                      <LightMode>
+                        <Screenshots>
+                          <Screenshot Path="assets\widgets\AgendaLight.png" DisplayAltText="Agenda widget" />
+                        </Screenshots>
+                      </LightMode>
+                    </ThemeResources>
+                  </Definition>
+                  <Definition
+                    Id="todo"
+                    DisplayName="To Do"
+                    Description="Your Microsoft To Do tasks. Tick them off right here."
+                    IsCustomizable="false">
+                    <Capabilities>
+                      <Capability><Size Name="medium" /></Capability>
+                      <Capability><Size Name="large" /></Capability>
+                    </Capabilities>
+                    <ThemeResources>
+                      <Icons><Icon Path="assets\widgets\Icon.png" /></Icons>
+                      <Screenshots>
+                        <Screenshot Path="assets\widgets\TodoLight.png" DisplayAltText="To Do widget" />
+                      </Screenshots>
+                      <DarkMode>
+                        <Screenshots>
+                          <Screenshot Path="assets\widgets\TodoDark.png" DisplayAltText="To Do widget" />
+                        </Screenshots>
+                      </DarkMode>
+                      <LightMode>
+                        <Screenshots>
+                          <Screenshot Path="assets\widgets\TodoLight.png" DisplayAltText="To Do widget" />
+                        </Screenshots>
+                      </LightMode>
+                    </ThemeResources>
+                  </Definition>
+                  <Definition
+                    Id="month"
+                    DisplayName="Month"
+                    Description="This month at a glance, with your next events."
+                    IsCustomizable="false">
+                    <Capabilities>
+                      <Capability><Size Name="large" /></Capability>
+                    </Capabilities>
+                    <ThemeResources>
+                      <Icons><Icon Path="assets\widgets\Icon.png" /></Icons>
+                      <Screenshots>
+                        <Screenshot Path="assets\widgets\MonthLight.png" DisplayAltText="Month widget" />
+                      </Screenshots>
+                      <DarkMode>
+                        <Screenshots>
+                          <Screenshot Path="assets\widgets\MonthDark.png" DisplayAltText="Month widget" />
+                        </Screenshots>
+                      </DarkMode>
+                      <LightMode>
+                        <Screenshots>
+                          <Screenshot Path="assets\widgets\MonthLight.png" DisplayAltText="Month widget" />
+                        </Screenshots>
+                      </LightMode>
+                    </ThemeResources>
+                  </Definition>
+                </Definitions>
+              </WidgetProvider>
+            </uap3:Properties>
+          </uap3:AppExtension>
+        </uap3:Extension>
       </Extensions>
     </Application>
   </Applications>
@@ -65,4 +179,16 @@
     <Capability Name="internetClient" />
     <rescap:Capability Name="runFullTrust" />
   </Capabilities>
+
+  <!-- Lets the Widgets board call our IWidgetProvider across processes. Windows' built-in
+       WinRT metadata marshaler (00000355-...) reads the interface from the .winmd. The
+       Windows App Runtime framework does not declare this interface for its dependents. -->
+  <Extensions>
+    <Extension Category="windows.activatableClass.proxyStub">
+      <ProxyStub ClassId="00000355-0000-0000-C000-000000000046">
+        <Path>Microsoft.Windows.Widgets.winmd</Path>
+        <Interface Name="Microsoft.Windows.Widgets.Providers.IWidgetProvider" InterfaceId="5C5774CC-72A0-452D-B9ED-075C0DD25EED" />
+      </ProxyStub>
+    </Extension>
+  </Extensions>
 </Package>

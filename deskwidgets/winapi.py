@@ -62,6 +62,9 @@ ASFW_ANY = 0xFFFFFFFF
 WAIT_OBJECT_0 = 0
 MUTEX_NAME = f"Local\\{config.APP_NAME}.Instance"
 EVENT_NAME = f"Local\\{config.APP_NAME}.Show"
+# A login (--startup) launch that finds us already running asks to be adopted quietly:
+# show the cards, but never take focus.
+QUIET_EVENT_NAME = f"Local\\{config.APP_NAME}.ShowQuiet"
 
 # Shadow style: "dwm" is a 1 px DwmExtendFrameIntoClientArea margin.
 # "class" is CS_DROPSHADOW. "border" is a 1 px grey edge and no shadow.
@@ -236,6 +239,13 @@ def _bind():
     kernel32.SetEvent.restype = wintypes.BOOL
     kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
     kernel32.WaitForSingleObject.restype = ctypes.c_uint
+    kernel32.WaitForMultipleObjects.argtypes = [
+        ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.BOOL,
+        ctypes.c_uint,
+    ]
+    kernel32.WaitForMultipleObjects.restype = ctypes.c_uint
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = wintypes.BOOL
     advapi32.RegNotifyChangeKeyValue.argtypes = [
@@ -299,6 +309,7 @@ _bind()
 
 _mutex = None
 _show_event = None
+_quiet_event = None
 _STARTUP_TASK_ID = "DeskLiteWidgetsStartup"
 _ERROR_INSUFFICIENT_BUFFER = 122
 
@@ -612,6 +623,18 @@ def apps_use_light_theme():
         return True
 
 
+def accent_colour():
+    """The Windows accent colour as '#RRGGBB', or None. DWM stores it as 0xAABBGGRR."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM") as key:
+            value, _kind = winreg.QueryValueEx(key, "AccentColor")
+        value = int(value) & 0xFFFFFFFF
+    except (OSError, TypeError, ValueError):
+        return None
+    red, green, blue = value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF
+    return f"#{red:02X}{green:02X}{blue:02X}"
+
+
 def watch_personalize(on_change):
     """Block a daemon thread on the Personalize key. No polling, no CPU while it waits.
 
@@ -673,34 +696,42 @@ def unhook():
     _hook_proc = None
 
 
-def claim_instance(on_show):
+def claim_instance(on_show, wake=True, quiet=False):
     """Return False when another instance already owns the mutex.
 
-    The first instance waits on the show event. A later instance signals it.
+    The first instance waits on the show events and calls on_show(quiet). A later instance
+    signals one of them: the quiet one for a login launch, none at all when `wake` is False
+    (a COM launch for the Widgets board must never pop up the cards).
     """
-    global _mutex, _show_event
+    global _mutex, _show_event, _quiet_event
     _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
     # No handle (e.g. access denied because an elevated copy owns it) also means "taken".
     if not _mutex or ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         if _mutex:
             kernel32.CloseHandle(_mutex)
         _mutex = None
-        user32.AllowSetForegroundWindow(ASFW_ANY)
-        event = kernel32.CreateEventW(None, False, False, EVENT_NAME)
+        if not wake:
+            return False
+        if not quiet:
+            user32.AllowSetForegroundWindow(ASFW_ANY)
+        event = kernel32.CreateEventW(None, False, False, QUIET_EVENT_NAME if quiet else EVENT_NAME)
         if event:
             kernel32.SetEvent(event)
             kernel32.CloseHandle(event)
         return False
     _show_event = kernel32.CreateEventW(None, False, False, EVENT_NAME)
-    if not _show_event:
+    _quiet_event = kernel32.CreateEventW(None, False, False, QUIET_EVENT_NAME)
+    if not _show_event or not _quiet_event:
         return True  # we still own the mutex; a second launch just cannot wake us
+    handles = (ctypes.c_void_p * 2)(_show_event, _quiet_event)
 
     def wait():
         while True:
             # WAIT_FAILED would otherwise spin on_show() forever.
-            if kernel32.WaitForSingleObject(_show_event, INFINITE) != WAIT_OBJECT_0:
+            index = kernel32.WaitForMultipleObjects(2, handles, False, INFINITE) - WAIT_OBJECT_0
+            if index not in (0, 1):
                 return
-            on_show()
+            on_show(index == 1)
 
     threading.Thread(target=wait, name="desk-show", daemon=True).start()
     return True

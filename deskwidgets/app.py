@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from deskwidgets import config, log, schedule, sprites, state, theme, tray, winapi
 from deskwidgets.auth import Auth
@@ -14,18 +14,37 @@ from deskwidgets.cards.calendar_card import CalendarCard
 from deskwidgets.cards.todo_card import TodoCard
 from deskwidgets.googlecal import Fetch, GoogleCal, calendar_wait, next_google, present
 from deskwidgets.graph import Graph
-from deskwidgets.model import apply_task_order, month_fetch_bounds_naive, up_next_bounds_naive
+from deskwidgets.model import apply_task_order, month_fetch_bounds_naive, next_wake, up_next_bounds_naive
 from deskwidgets.worker import Worker
 
 
 _EXIT_WRITE_WAIT_SEC = 3.0
+# A copy started only for the Widgets board quits after this long with no widget on screen.
+_HEADLESS_IDLE_MS = 10 * 60 * 1000
+_WIDGET_ACTIONS = 10
+_WIDGET_ACTION_WINDOW_SEC = 10.0
 
 
 class App:
-    def __init__(self, root, scale, background_launch=False):
+    def __init__(self, root, scale, background_launch=False, headless=False):
         self.root = root
         self.scale = scale
-        self._background_launch = bool(background_launch)
+        self._background_launch = bool(background_launch or headless)
+        # Started by COM for the Widgets board: no cards and no tray until the user opens us.
+        self._headless = bool(headless)
+        self._widgets = None
+        self._widget_sent = {}
+        self._widget_tokens = {}
+        self._widget_events = None
+        self._widget_tasks = None
+        self._widget_list = ("", "")
+        self._widget_tick_after = None
+        self._widget_idle_after = None
+        self._widget_actions = []
+        self._widget_issuer = None
+        self._widget_hidden = {}
+        self._widget_day = date.today()
+        self._widget_out = False
         self._auth = Auth()
         self._graph = Graph()
         self._google = GoogleCal(self._graph.session)
@@ -114,7 +133,7 @@ class App:
             on_hide=self._hide_calendar,
             on_google=self._on_google_menu,
             on_today=self._jump_today,
-            shown=self._calendar_shown,
+            shown=self._calendar_shown and not self._headless,
             glass=self._glass,
             fonts=fonts,
         )
@@ -134,7 +153,7 @@ class App:
             on_complete=self._complete_task,
             on_remove=self._remove_task,
             on_hide=self._hide_todo,
-            shown=self._todo_shown,
+            shown=self._todo_shown and not self._headless,
             glass=self._glass,
             fonts=fonts,
             on_important=self._set_task_importance,
@@ -150,21 +169,9 @@ class App:
         self._calendar._google_state_fn = self._google_menu_state
         self._calendar.set_google(self._google_menu_state())
         winapi.restack_desktop()
-        winapi.install_hook()
-        self._tray = tray.Tray(
-            post=self._worker.post,
-            on_show=self.show_cards,
-            on_exit=self.exit,
-            on_calendar=self._set_calendar_shown,
-            on_todo=self._set_todo_shown,
-            on_refresh=self._refresh_now,
-            on_startup=self._set_startup,
-            show_calendar=self._calendar_shown,
-            show_todo=self._todo_shown,
-            startup=winapi.starts_with_windows(),
-            on_glass=self._set_glass,
-            glass=self._glass,
-        )
+        if not self._headless:
+            winapi.install_hook()  # the foreground hook only matters with cards on screen
+            self._tray = self._make_tray()
         self._calendar.set_actions(
             self.refresh_calendar, self.sign_out, self._set_startup, self._set_glass, self._stack_cards
         )
@@ -181,10 +188,36 @@ class App:
         if restored_cards:
             self._save()
 
-    def show_cards(self):
-        """Show the cards the user left enabled, and lift them above other windows."""
+    def _make_tray(self):
+        return tray.Tray(
+            post=self._worker.post,
+            on_show=self.show_cards,
+            on_exit=self.exit,
+            on_calendar=self._set_calendar_shown,
+            on_todo=self._set_todo_shown,
+            on_refresh=self._refresh_now,
+            on_startup=self._set_startup,
+            show_calendar=self._calendar_shown,
+            show_todo=self._todo_shown,
+            startup=winapi.starts_with_windows(),
+            on_glass=self._set_glass,
+            glass=self._glass,
+        )
+
+    def show_cards(self, quiet=False):
+        """Show the cards the user left enabled, and lift them above other windows.
+
+        `quiet` is a login launch: never take focus, and leave both cards hidden if the
+        user hid them, exactly like a --startup launch of a fresh process.
+        """
+        if getattr(self, "_headless", False):
+            # The user (or login) opened the app while it served only the Widgets board.
+            self._headless = False
+            self._cancel_widget_idle()
+            winapi.install_hook()
+            self._tray = self._make_tray()
         restored = False
-        if not self._calendar_shown and not self._todo_shown:
+        if not quiet and not self._calendar_shown and not self._todo_shown:
             self._calendar_shown = True
             self._todo_shown = True
             if self._tray is not None:
@@ -200,7 +233,7 @@ class App:
             self._todo.show_on_screen(self._origins[1], self._sizes[1])
         if restored:
             self._save()
-        self._raise_briefly(focus=True)
+        self._raise_briefly(focus=not quiet)
         if restored and self._signed_in:
             now = time.monotonic()
             need_cal = schedule.focus_due(self._cal_at, now, config.FOCUS_REFRESH_SEC)
@@ -299,7 +332,12 @@ class App:
         winapi.restack_desktop()
 
     def _refresh_now(self):
-        if self._exiting or not self._signed_in:
+        if self._exiting:
+            return
+        if self._awaiting_first_sign_in():
+            self._retry_startup()  # e.g. Refresh on a widget still waiting for the first sign-in
+            return
+        if not self._signed_in:
             return
         self._cal_cache.clear()
         self._graph.clear_cache()
@@ -391,6 +429,8 @@ class App:
         if self._exiting:
             return
         self._exiting = True
+        if getattr(self, "_widgets", None) is not None:
+            self._widgets.stop()  # no new COM activations into an exiting process
         self._cancel_refresh()
         if self._trim_after is not None:
             try:
@@ -486,6 +526,9 @@ class App:
         self._save()
         if shown:
             self._load("refresh", clear=False, hwnd=self._calendar.hwnd)
+        elif getattr(self, "_widget_events", None) is not None:
+            self._widget_events = tuple(e for e in self._widget_events if e.calendar_id != calendar_id)
+            self._publish_widgets()
 
     def _retry(self):
         if self._awaiting_first_sign_in():
@@ -714,6 +757,7 @@ class App:
                 self._layout,
                 self._hidden,
             )
+            self._note_widget_events(loaded.events)
             return
         if self._have and not clear:
             self._calendar.show_offline(self._updated)
@@ -746,6 +790,7 @@ class App:
                 pruned = True
         self._todo.set_has_custom_order(bool(self._task_order.get(task_load.list_id)))
         self._todo.show_tasks(task_load.lists, ordered, task_load.list_id)
+        self._note_widget_tasks(task_load, ordered)
         if (changed and task_load.list_id) or pruned:
             self._save()
 
@@ -867,11 +912,13 @@ class App:
 
         self._worker.submit(work, done)
 
-    def _complete_task(self, task_id, completed, list_id=None):
+    def _complete_task(self, task_id, completed, list_id=None, from_widget=False):
         if str(task_id).startswith("local-"):
             return
         list_id = list_id or self._list_id
         status_name = "completed" if completed else "notStarted"
+        if completed and not from_widget:
+            self._widget_hide(task_id, list_id)  # the board follows the card at once
         self._edits += 1
 
         def work():
@@ -892,8 +939,11 @@ class App:
 
         def done(value, error):
             self._edits = max(0, self._edits - 1)
-            if completed and (error or not value or not _saved(value)):
-                self._todo.fail_complete(task_id)
+            failed = completed and (error or not value or not _saved(value))
+            self._widget_completed(task_id, not failed)
+            if failed:
+                if not from_widget:
+                    self._todo.fail_complete(task_id)
                 return
             if self._edits == 0:
                 self._arm("edit", config.EDIT_SETTLE_SEC)
@@ -1041,6 +1091,10 @@ class App:
         self._todo.set_session(False, None)
         self._calendar.show_signed_out()
         self._todo.show_signed_out()
+        self._widget_events = None
+        self._widget_tasks = None
+        self._widget_out = True
+        self._publish_widgets()
 
     def _on_focus(self, which, event):
         if not self._ready or self._exiting or not self._signed_in:
@@ -1077,10 +1131,10 @@ class App:
     def _timed(self, which):
         if self._exiting or not self._signed_in:
             return
-        if which == "calendar" and not getattr(self, "_calendar_shown", True):
+        if which == "calendar" and not self._wants("calendar"):
             self._arm("calendar", config.CALENDAR_REFRESH_SEC)
             return
-        if which == "tasks" and not getattr(self, "_todo_shown", True):
+        if which == "tasks" and not self._wants("tasks"):
             self._arm("tasks", config.TASK_REFRESH_SEC)
             return
         if winapi.session_locked():
@@ -1273,6 +1327,270 @@ class App:
         if token:
             self._worker.submit(lambda: self._google.revoke(token), lambda _value, _error: None)
 
+    # ---- Widgets board ----------------------------------------------------------------
+
+    def _wants(self, which):
+        """Whether a timed refresh is worth it: a card is on screen, or a board widget is."""
+        shown = getattr(self, "_calendar_shown" if which == "calendar" else "_todo_shown", True)
+        if shown and not getattr(self, "_headless", False):
+            return True
+        host = getattr(self, "_widgets", None)
+        if host is None:
+            return False
+        kinds = ("agenda", "month") if which == "calendar" else ("todo",)
+        return any(widget.active and widget.kind in kinds for widget in host.widgets())
+
+    def attach_widgets(self, host):
+        """Called once from main() with the running provider, or None."""
+        self._widgets = host
+        if host is not None:
+            from deskwidgets.widgetview import Tokens
+
+            self._widget_issuer = Tokens()
+        if self._headless:
+            self._arm_widget_idle()
+
+    def _widget(self, widget_id):
+        for widget in self._widgets.widgets():
+            if widget.id == widget_id:
+                return widget
+        return None
+
+    def on_widget_event(self, kind, widget_id, verb=None, data=None):
+        """Tk thread. Events come from widgethost on COM threads via Worker.post."""
+        if self._exiting or self._widgets is None:
+            return
+        if kind in ("create", "activate", "recover", "resize"):
+            # Recovered and resized widgets may be off screen: only visible ones get work.
+            widget = self._widget(widget_id)
+            if widget is not None and widget.active:
+                self._publish_widget(widget, force=True)
+                if kind != "resize":
+                    self._follow_this_month()
+                    self._refresh_for_widgets()
+        elif kind == "action":
+            self._widget_action(widget_id, verb, data)
+        elif kind in ("deactivate", "delete"):
+            self._widget_sent.pop(widget_id, None)
+            if kind == "delete":
+                self._widget_tokens.pop(widget_id, None)
+        self._arm_widget_tick()
+        if self._headless:
+            # A copy started only for the board lives while some widget is on screen.
+            if self._widgets.any_active():
+                self._cancel_widget_idle()
+            elif self._widget_idle_after is None:
+                self._arm_widget_idle()
+
+    def _refresh_for_widgets(self):
+        """A widget came on screen: refresh like a focused card would, if the data is old."""
+        if not self._ready or not self._signed_in or winapi.session_locked():
+            return
+        now = time.monotonic()
+        need_cal = not self._cal_busy and schedule.focus_due(self._cal_at, now, config.FOCUS_REFRESH_SEC)
+        need_tasks = (
+            not self._task_busy
+            and not (self._edits or self._todo.has_pending_edit())
+            and schedule.focus_due(self._task_at, now, config.FOCUS_REFRESH_SEC)
+        )
+        if need_cal or need_tasks:
+            self._load(
+                "refresh",
+                clear=False,
+                hwnd=self._calendar.hwnd,
+                with_tasks=need_tasks,
+                tasks_only=not need_cal,
+                background=True,
+            )
+
+    def _follow_this_month(self, rollover=False):
+        """Point the card back at this month when nobody is looking at it, so the widgets'
+        events keep loading. A card left on last month after midnight on the 1st follows too;
+        a card the user is browsing on screen is left alone."""
+        first = date.today().replace(day=1)
+        if self._month == first:
+            return
+        previous = (first - timedelta(days=1)).replace(day=1)
+        if (rollover and self._month == previous) or self._headless or not self._calendar_shown:
+            self._jump_today()
+
+    def _note_widget_events(self, events):
+        """Keep events for the board only while they cover this month and Up Next."""
+        if self._widgets is None:
+            return
+        today = date.today()
+        wanted = month_fetch_bounds_naive(today.year, today.month, today)
+        loaded = self._cal_range
+        if loaded is None or loaded[0] > wanted[0] or loaded[1] < wanted[1]:
+            return  # the user is browsing another month on the card
+        hidden = set(self._hidden)
+        self._widget_events = tuple(e for e in events if e.calendar_id not in hidden)
+        self._publish_widgets()
+
+    def _note_widget_tasks(self, task_load, ordered):
+        if self._widgets is None:
+            return
+        name = ""
+        for task_list in task_load.lists or ():
+            if task_list.id == task_load.list_id:
+                name = task_list.name
+                break
+        self._widget_list = (task_load.list_id or "", name)
+        self._widget_tasks = tuple(ordered)
+        self._publish_widgets()
+
+    def _widget_snapshot(self):
+        from deskwidgets.widgetview import Snapshot
+
+        if self._signed_in:
+            return Snapshot(
+                "ready", self._widget_events, self._widget_tasks, self._widget_list[1], winapi.accent_colour()
+            )
+        # _widget_out: the last sign-in attempt ended signed out (cleared by signing in).
+        if self._signed_out or self._widget_out:
+            return Snapshot("signed_out")
+        return Snapshot("loading")
+
+    def _publish_widgets(self):
+        host = getattr(self, "_widgets", None)
+        if host is None or self._exiting:
+            return
+        snap = self._widget_snapshot()  # once per publish, not once per widget
+        now = datetime.now().astimezone()
+        for widget in host.widgets():
+            if widget.active:
+                self._publish_widget(widget, snap=snap, now=now)
+        self._arm_widget_tick()
+
+    def _publish_widget(self, widget, force=False, snap=None, now=None):
+        from deskwidgets import widgetview
+
+        try:
+            template, data, tokens = widgetview.payload(
+                widget.kind,
+                widget.size,
+                snap or self._widget_snapshot(),
+                now or datetime.now().astimezone(),
+                self._widget_issuer.issue,
+            )
+        except Exception as exc:
+            log.record(log.error_kind(exc))
+            return
+        key = hash((template, data))
+        self._widget_tokens[widget.id] = tokens
+        if not force and self._widget_sent.get(widget.id) == key:
+            return
+        self._widget_sent[widget.id] = key
+        self._widgets.update(widget.id, template, data)
+
+    def _arm_widget_tick(self):
+        """Re-render while a widget is visible: when an event starts or ends, and at midnight
+        (dates and To Do due labels change then). No timer at all without a visible widget."""
+        if self._widget_tick_after is not None:
+            try:
+                self.root.after_cancel(self._widget_tick_after)
+            except tk.TclError:
+                pass
+            self._widget_tick_after = None
+        host = self._widgets
+        if host is None or self._exiting:
+            return
+        active = [w for w in host.widgets() if w.active]
+        if not active:
+            return
+        calendar = any(w.kind != "todo" for w in active)
+        now = datetime.now().astimezone()
+        wake = next_wake(now, (self._widget_events or ()) if calendar else ())
+        delay = max(1000, int((wake - now).total_seconds() * 1000) + 500)
+        self._widget_tick_after = self.root.after(delay, self._widget_tick)
+
+    def _widget_tick(self):
+        self._widget_tick_after = None
+        today = date.today()
+        if today != self._widget_day:
+            self._widget_day = today
+            self._follow_this_month(rollover=True)
+        self._publish_widgets()
+
+    def _widget_action(self, widget_id, verb, data):
+        from deskwidgets import links, widgetview
+
+        now = time.monotonic()
+        self._widget_actions = [t for t in self._widget_actions if now - t < _WIDGET_ACTION_WINDOW_SEC]
+        if len(self._widget_actions) >= _WIDGET_ACTIONS:
+            return  # a flood is dropped without writing the log each time
+        self._widget_actions.append(now)
+        parsed = widgetview.parse_action(verb, data)
+        if parsed is None:
+            log.record("widget_action_bad")
+            return
+        if winapi.session_locked():
+            return  # act only for a signed-in, unlocked user
+        verb, token = parsed
+        tokens = self._widget_tokens.get(widget_id, {})
+        if verb == "open_app":
+            self.show_cards()
+        elif verb == "open_calendar":
+            links.open_in_app(None)
+        elif verb == "open_todo":
+            links.open_todo_app()
+        elif verb == "refresh":
+            self._refresh_now()
+        elif verb == "open_event":
+            if token.startswith("e") and token in tokens:
+                links.open_in_app(tokens[token] or None)
+        elif verb == "complete":
+            task_id = tokens.get(token) if token.startswith("t") else None
+            list_id = self._widget_list[0]
+            if not task_id or not self._widget_hide(task_id, list_id):
+                return  # only a task this widget showed, and still has
+            self._complete_task(task_id, True, list_id=list_id, from_widget=True)
+
+    def _widget_hide(self, task_id, list_id):
+        """Take a task off the widgets at once while its completion is sent."""
+        if getattr(self, "_widgets", None) is None or list_id != self._widget_list[0]:
+            return False
+        tasks = self._widget_tasks or ()
+        for index, task in enumerate(tasks):
+            if task.id == task_id:
+                self._widget_hidden[task_id] = (index, task)
+                self._widget_tasks = tasks[:index] + tasks[index + 1 :]
+                self._publish_widgets()
+                return True
+        return False
+
+    def _widget_completed(self, task_id, ok):
+        """A completion finished. On failure the task comes back at once, even when a
+        reload is not possible (signed out, offline)."""
+        hidden = getattr(self, "_widget_hidden", {}).pop(task_id, None)
+        if ok or hidden is None:
+            return
+        index, task = hidden
+        tasks = list(self._widget_tasks or ())
+        if all(t.id != task_id for t in tasks):
+            tasks.insert(min(index, len(tasks)), task)
+            self._widget_tasks = tuple(tasks)
+            self._publish_widgets()
+        self.refresh_tasks()
+
+    def _arm_widget_idle(self):
+        self._cancel_widget_idle()
+        self._widget_idle_after = self.root.after(_HEADLESS_IDLE_MS, self._widget_idle)
+
+    def _cancel_widget_idle(self):
+        if self._widget_idle_after is not None:
+            try:
+                self.root.after_cancel(self._widget_idle_after)
+            except tk.TclError:
+                pass
+            self._widget_idle_after = None
+
+    def _widget_idle(self):
+        self._widget_idle_after = None
+        host = self._widgets
+        if self._headless and (host is None or host.failed or not host.any_active()):
+            self.exit()
+
     def _save(self):
         try:
             state.save(
@@ -1299,21 +1617,29 @@ def _saved(status):
     return isinstance(status, int) and 200 <= status < 300
 
 
+def _provider_launch(args):
+    """COM started us for the Widgets board (packaged ExeServer arguments)."""
+    return "--widget-provider" in args or any(a.lower() in ("-embedding", "/embedding") for a in args)
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
-    background_launch = "--startup" in args
+    provider_launch = _provider_launch(args)
+    background_launch = "--startup" in args or provider_launch
     holder = {"pending_show": False}
     holder_lock = threading.Lock()
 
-    def on_show():
+    def on_show(quiet=False):
         with holder_lock:
             app = holder.get("app")
             if app is None:
-                holder["pending_show"] = True
+                holder["pending_show"] = "quiet" if quiet else "show"
                 return
-        app._worker.post(lambda _value, _error: app.show_cards())
+        app._worker.post(lambda _value, _error: app.show_cards(quiet=quiet))
 
-    if not winapi.claim_instance(on_show):
+    if provider_launch and not winapi.is_packaged():
+        return  # only a package has a COM registration to serve
+    if not winapi.claim_instance(on_show, wake=not provider_launch, quiet="--startup" in args):
         return
     winapi.set_app_user_model_id()
     winapi.set_dpi_aware()
@@ -1329,7 +1655,7 @@ def main(argv=None):
     except tk.TclError:
         pass
     try:
-        app = App(root, scale, background_launch=background_launch)
+        app = App(root, scale, background_launch=background_launch, headless=provider_launch)
     except Exception as exc:
         log.record(log.error_kind(exc))
         raise
@@ -1340,7 +1666,14 @@ def main(argv=None):
     winapi.watch_personalize(
         lambda: app._worker.post(lambda _value, _error: app.follow_windows_theme())
     )
+    if winapi.is_packaged():
+        from deskwidgets import widgethost, widgetview
+
+        def on_widget_event(kind, widget_id, verb, data):
+            app._worker.post(lambda _value, _error: app.on_widget_event(kind, widget_id, verb, data))
+
+        app.attach_widgets(widgethost.start(widgetview.KINDS, on_widget_event))
     root.after(0, app.start)
     if pending_show:
-        root.after(0, app.show_cards)
+        root.after(0, lambda: app.show_cards(quiet=pending_show == "quiet"))
     root.mainloop()
