@@ -85,6 +85,11 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(all(len(t) <= wv._TOKEN_LIMIT and t.startswith("t") for t in tokens))
         self.assertNotIn("t1", tokens)
 
+    def test_backgrounds_are_stretched_never_tiled(self):
+        # A repeated 1 x 1 image made the Widgets board spend seconds of CPU on every open.
+        for name in wv._TEMPLATES:
+            self.assertNotIn('"Repeat"', wv.template_text(name), name)
+
     def test_template_never_carries_data(self):
         hostile = Task("x", '"${list}" [Join](https://evil.example) {{DATE(2026-01-01)}}', None)
         template, data, _tokens = _payload("todo", "medium", wv.Snapshot("ready", (), (hostile,), "L"))
@@ -129,7 +134,7 @@ class RenderTests(unittest.TestCase):
         late = _event("Late", 10, days=-1)
         _t, data, _tokens = _payload("month", "large", wv.Snapshot("ready", (long_one, late), (), ""))
         dots = [cell["dot"] for week in json.loads(data)["weeks"] for cell in week["days"] if cell["look"] != "outside"]
-        self.assertTrue(all(dot != wv._CLEAR for dot in dots))
+        self.assertTrue(all(dot for dot in dots))
 
 
 class RowTimeTests(unittest.TestCase):
@@ -154,7 +159,7 @@ class RowTimeTests(unittest.TestCase):
         cross = Event("c", "#378ADD", "Cross", True, None, None, date(2026, 11, 28), date(2026, 12, 3))
         _t, data, _tokens = _payload("month", "large", wv.Snapshot("ready", (cross,), (), ""))
         cells = [cell for week in json.loads(data)["weeks"] for cell in week["days"]]
-        self.assertTrue(all(cell["dot"] == wv._CLEAR for cell in cells if cell["look"] == "outside"))
+        self.assertTrue(all(cell["dot"] == "" for cell in cells if cell["look"] == "outside"))
 
 
 def _short_day(day):

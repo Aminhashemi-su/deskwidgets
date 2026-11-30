@@ -1383,15 +1383,16 @@ class App:
                 self._arm_widget_idle()
 
     def _refresh_for_widgets(self):
-        """A widget came on screen: refresh like a focused card would, if the data is old."""
+        """A widget came on screen: refresh only data older than its normal refresh interval,
+        so opening the board doesn't start network work on every Win+W."""
         if not self._ready or not self._signed_in or winapi.session_locked():
             return
         now = time.monotonic()
-        need_cal = not self._cal_busy and schedule.focus_due(self._cal_at, now, config.FOCUS_REFRESH_SEC)
+        need_cal = not self._cal_busy and schedule.focus_due(self._cal_at, now, config.CALENDAR_REFRESH_SEC)
         need_tasks = (
             not self._task_busy
             and not (self._edits or self._todo.has_pending_edit())
-            and schedule.focus_due(self._task_at, now, config.FOCUS_REFRESH_SEC)
+            and schedule.focus_due(self._task_at, now, config.TASK_REFRESH_SEC)
         )
         if need_cal or need_tasks:
             self._load(

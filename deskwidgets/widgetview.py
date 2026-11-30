@@ -128,6 +128,12 @@ def _caption(text, **style):
     return _text(text, **{"size": "Small", "isSubtle": True, **style})
 
 
+def _fill(url):
+    """A solid background from a 1 x 1 image, stretched once. Never "Repeat": the board
+    tiles a repeated image pixel by pixel, which cost it seconds of CPU per open."""
+    return {"url": url, "fillMode": "Cover"}
+
+
 def _spacer(width):
     return {"type": "Column", "width": width, "spacing": "None", "items": []}
 
@@ -138,7 +144,7 @@ def _hero(bar, title_style, lines, action, height):
     return {
         "type": "Container",
         "minHeight": height,
-        "backgroundImage": {"url": "${tint}", "fillMode": "Repeat"},
+        "backgroundImage": _fill("${tint}"),
         "selectAction": action,
         "items": [
             {
@@ -247,7 +253,7 @@ _TASK_HERO = {
             "type": "Container",
             "minHeight": "64px",
             "verticalContentAlignment": "Center",
-            "backgroundImage": {"url": "${tint}", "fillMode": "Repeat"},
+            "backgroundImage": _fill("${tint}"),
             "items": [
                 {
                     "type": "ColumnSet",
@@ -332,6 +338,7 @@ _MONTH_DAY = {
     "$data": "${days}",
     "width": "stretch",
     "spacing": "None",
+    "minHeight": "30px",  # even rows without placeholder images on free days
     "items": [
         {
             # Today sits on a small solid tile in the Windows accent colour, centred in its
@@ -344,7 +351,7 @@ _MONTH_DAY = {
                 {
                     "type": "Column",
                     "width": "auto",
-                    "backgroundImage": {"url": "${tile}", "fillMode": "Repeat"},
+                    "backgroundImage": _fill("${tile}"),
                     "items": [_text("${n}", horizontalAlignment="Center", size="Small", weight="Bolder", color="Light")],
                 },
                 {"type": "Column", "width": "stretch", "spacing": "None", "items": []},
@@ -353,8 +360,18 @@ _MONTH_DAY = {
         _day_text("day", spacing="None"),
         _day_text("weekend", isSubtle=True, spacing="None"),
         _day_text("outside", spacing="None"),
-        # A dot in the colour of that day's first event (transparent on a free day).
-        {"type": "Image", "url": "${dot}", "width": "6px", "height": "6px", "horizontalAlignment": "Center", "spacing": "Small", "altText": ""},
+        # A dot in the colour of that day's first event. Busy days only: every image is work
+        # for the board on each open, so free days carry none.
+        {
+            "type": "Image",
+            "$when": "${dot != ''}",
+            "url": "${dot}",
+            "width": "6px",
+            "height": "6px",
+            "horizontalAlignment": "Center",
+            "spacing": "Small",
+            "altText": "",
+        },
     ],
 }
 
@@ -460,7 +477,7 @@ def _cached(key, make):
 
 
 def _swatch(hex_colour, alpha):
-    """A 1 x 1 PNG of one colour. Stretched it draws a bar; repeated it tints a block.
+    """A 1 x 1 PNG of one colour. Stretched it draws a bar or tints a block.
     The board colours images, not text, by hex."""
     key = ("swatch", hex_colour if isinstance(hex_colour, str) and len(hex_colour) <= 9 else "", alpha)
     return _cached(key, lambda: _png(1, 1, [_rgb(key[1]) + bytes([alpha & 0xFF])]))
@@ -504,7 +521,6 @@ def circle(hex_colour, size, ring=0.0):
     return _cached(("circle", colour, size, ring), make)
 
 
-_CLEAR = _png(1, 1, [bytes(4)])  # transparent placeholder that keeps a row's height
 
 
 # ---- text ---------------------------------------------------------------------------
@@ -694,7 +710,7 @@ def _month(snap, now, tokens, issue):
             cell = {
                 "n": _NBSP if outside else str(day.day),  # only this month, like a wall calendar
                 "look": look,
-                "dot": circle(busy[day], 6) if day in busy and not outside else _CLEAR,
+                "dot": circle(busy[day], 6) if day in busy and not outside else "",
             }
             if look == "today":
                 cell["n"] = f"{_NBSP}{_NBSP}{day.day}{_NBSP}{_NBSP}"  # breathing room on the tile
