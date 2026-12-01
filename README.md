@@ -12,7 +12,7 @@ The simple, phone-style widgets for Outlook, Google Calendar and Microsoft To Do
   </picture>
 </a>
 
-<sub>Light · Fast · Private &nbsp;—&nbsp; about 25 MB of memory, on screen in under a second, 0% CPU when idle</sub>
+<sub>Light · Fast · Private &nbsp;—&nbsp; about 15 MB of memory in Task Manager, on screen in under a second, 0% CPU when idle</sub>
 
 </div>
 
@@ -32,7 +32,7 @@ The simple, phone-style widgets for Outlook, Google Calendar and Microsoft To Do
 - **Several Microsoft accounts:** add more personal Microsoft accounts from the card menu and switch between them; each account keeps its own To Do list. Sign in always lets you pick the account.
 - **Windows Widgets board:** add **Agenda**, **Month** and **To Do** widgets to the Widgets board (Win+W). Each leads with what's next — your next event in its calendar colour, or your top task — and you can tick tasks off right there. The board talks to the same running app, so there's no second sign-in; if the app isn't running, Windows starts it in the background and it quits again after 10 idle minutes.
 - **Fits into Windows 11:** follows the Windows light or dark theme automatically, offers optional translucent Glass mode, stays on the desktop after Win+D, supports Pin on top and one-click card stacking, and runs quietly from the system tray with no taskbar button.
-- **Light:** about 25 MB of private memory, cards on screen in well under a second, and 0% CPU while idle.
+- **Light:** about 15 MB of memory in Task Manager, cards on screen in well under a second, and 0% CPU while idle.
 
 ### On the Windows Widgets board
 
